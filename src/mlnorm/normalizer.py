@@ -325,7 +325,7 @@ class Normalizer:
     optionally with word-level alignment and edit trace.
 
     Usage:
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         result = nz.normalize("u wanna go?")
         print(result.text)  # "you want to go?"
 
@@ -341,12 +341,13 @@ class Normalizer:
         # that declare supports_document_context
         results = nz.normalize_document(paragraph_lines)
 
-        # Pluggable backends
-        nz = Normalizer(lang="en", backend="ufal")       # default
+        # Pluggable backends: every Normalizer names its backend
+        nz = Normalizer(lang="en", backend="ufal")       # ByT5 models
         nz = Normalizer(lang="en", backend="mfr")        # MFR baseline
 
     Args:
-        lang: Language code (e.g. "en", "vi") or "auto" for detection.
+        lang: Language code (e.g. "en", "vi"), or "auto" to detect the
+            language of each input (needs the ``auto`` extra). Required.
         bias: Conservativeness bias (>1 = keep originals, <1 = normalize more).
         casing: Casing mode ("faithful" or "restore").
         device: Torch device ("cpu", "cuda", etc.). Auto-detected if None.
@@ -355,7 +356,8 @@ class Normalizer:
         cache_dir: Directory for caching downloaded models.
         merge_repair: Whether to enable the merge-repair heuristic (§9.5).
         enhance: Whether to apply rule-based cleanup after postprocessing.
-        backend: Backend name ("ufal", "mfr", "llm", "cascade"). Default "ufal".
+        backend: Backend name ("ufal", "mfr", "llm", "cascade"). Required,
+            keyword-only: there is no default backend.
         backend_config: Additional backend-specific configuration dict.
         abstain_below: Confidence threshold for abstention — if the top
             candidate's score is below this value, keep the original token.
@@ -377,7 +379,7 @@ class Normalizer:
 
     def __init__(
         self,
-        lang: str = "auto",
+        lang: str,
         *,
         bias: Optional[float] = None,
         casing: Optional[str] = None,
@@ -387,13 +389,25 @@ class Normalizer:
         cache_dir: Optional[str] = None,
         merge_repair: bool = False,
         enhance: bool = False,
-        backend: str = "ufal",
+        backend: str,
         backend_config: Optional[dict] = None,
         abstain_below: Optional[float] = None,
         abstain_margin: Optional[float] = None,
         return_candidates: bool = False,
         validate_backend_output: bool = True,
     ):
+        # Both choices are the caller's: a missing language is not guessed
+        # and a missing backend is not defaulted to one that needs PyTorch.
+        if not isinstance(lang, str) or not lang.strip():
+            raise ValueError(
+                f"Normalizer needs a language: pass lang='en' (a language "
+                f"code) or lang='auto' to detect it; got {lang!r}."
+            )
+        if not isinstance(backend, str) or not backend.strip():
+            raise ValueError(
+                f"Normalizer needs a backend: pass backend='mfr', 'ufal', "
+                f"'llm' or 'cascade'; got {backend!r}."
+            )
         self.default_lang = lang
         self.bias = bias
         self.casing = casing
@@ -649,8 +663,8 @@ class Normalizer:
         """
         Verify that this configuration's optional dependencies are installed.
 
-        The core package deliberately ships without heavy dependencies, so a
-        default ``Normalizer()`` needs ``mlnorm[ufal]`` (PyTorch),
+        The core package deliberately ships without heavy dependencies, so
+        ``backend="ufal"`` needs ``mlnorm[ufal]`` (PyTorch),
         ``lang="auto"`` needs ``mlnorm[auto]`` (langdetect), and Thai or
         Japanese need their segmenters. Calling this first turns "crash
         after reading a 10k-line file" into an immediate, actionable error

@@ -89,20 +89,58 @@ class NormalizerConfig:
 # Argument registration
 # ---------------------------------------------------------------------------
 
+def _registered_backends() -> list[str]:
+    """Every registered name, plugins included: for error messages only."""
+    from mlnorm.backend import list_backends
+    return list_backends()
+
+
+def _is_backend(name: str) -> bool:
+    """Built-in names first, plugins only on a miss (as make_backend)."""
+    from mlnorm.backend import has_backend
+    return has_backend(name)
+
+
+def _is_blank(value) -> bool:
+    return not isinstance(value, str) or not value.strip()
+
+
+def _lang_code(value: str) -> str:
+    """argparse ``type`` for ``--lang``: a non-blank language code."""
+    if _is_blank(value):
+        raise argparse.ArgumentTypeError(
+            "needs a language code (e.g. en) or auto, not an empty value"
+        )
+    return value
+
+
+def _backend_name(value: str) -> str:
+    """argparse ``type`` for ``--backend``: a registered backend name."""
+    if not _is_backend(value):
+        raise argparse.ArgumentTypeError(
+            f"unknown backend {value!r}; choose one of: "
+            f"{', '.join(_registered_backends())}"
+        )
+    return value
+
+
 def add_normalizer_arguments(
     parser: argparse.ArgumentParser,
     feature_set: FeatureSet = FeatureSet.NORMALIZE,
     *,
-    required_lang: bool = True,
+    required: bool = True,
 ) -> None:
     """Register normalizer arguments on *parser* according to *feature_set*.
 
-    All defaults are ``None`` so that ``load_normalizer_config`` can
+    ``--lang`` and ``--backend`` are required unless *required* is false
+    (the root parser's shorthand, whose handler checks them itself).
+    All other defaults are ``None`` so that ``load_normalizer_config`` can
     distinguish "not provided" from "explicitly set".
     """
     # -- Core arguments (always present) --
-    parser.add_argument("--lang", type=str, required=required_lang,
-                        help="Language code (e.g. en, vi, auto)")
+    parser.add_argument("--lang", type=_lang_code, required=required,
+                        help="Language code (e.g. en, vi), or auto to "
+                             "detect it (required)")
     parser.add_argument("--bias", type=float, default=None,
                         help="Conservativeness bias")
     parser.add_argument("--casing", type=str,
@@ -116,8 +154,10 @@ def add_normalizer_arguments(
                              "for the language)")
     parser.add_argument("--enhance", action="store_true", default=None,
                         help="Apply rule-based cleanup after postprocessing")
-    parser.add_argument("--backend", type=str, default=None,
-                        help="Normalization backend (ufal, mfr, llm, cascade)")
+    parser.add_argument("--backend", type=_backend_name, required=required,
+                        default=None,
+                        help="Normalization backend: mfr, ufal, llm or "
+                             "cascade (required)")
     parser.add_argument("--backend-config", type=str, default=None,
                         help="Path to backend config YAML file")
 
@@ -203,12 +243,29 @@ def validate_config(config: NormalizerConfig) -> None:
     """Validate a ``NormalizerConfig``, raising on invalid combinations.
 
     Checks:
+    - ``lang`` and ``backend`` are set, and ``backend`` is registered.
     - ``batch_size`` must be >= 1 when set.
     - ``bias`` must be finite and > 0.
     - ``--model-path`` requires an explicit ``--lang`` (not ``auto``).
     - ``--dict-validation`` is only supported by the ``ufal`` backend.
     - Dict-related flags without ``--dict-validation`` emit a warning.
     """
+    # Both are the caller's choice; neither is defaulted.
+    if _is_blank(config.lang):
+        raise ValueError(
+            "--lang is required: a language code (e.g. en) or auto"
+        )
+    if _is_blank(config.backend):
+        raise ValueError(
+            "--backend is required: one of "
+            f"{', '.join(_registered_backends())}"
+        )
+    if not _is_backend(config.backend):
+        raise ValueError(
+            f"--backend {config.backend!r} is not a registered backend; "
+            f"choose one of: {', '.join(_registered_backends())}"
+        )
+
     # Range: batch_size
     if config.batch_size is not None and config.batch_size < 1:
         raise ValueError(
@@ -228,7 +285,7 @@ def validate_config(config: NormalizerConfig) -> None:
             )
 
     # model-path + lang=auto is a dead combination
-    if config.model_path and (config.lang is None or config.lang == "auto"):
+    if config.model_path and config.lang == "auto":
         raise ValueError(
             "--model-path requires an explicit --lang (not 'auto'). "
             "The model map is keyed by language code, so 'auto' would "
@@ -236,12 +293,11 @@ def validate_config(config: NormalizerConfig) -> None:
         )
 
     # dict-validation backend compatibility
-    resolved_backend = config.backend or "ufal"
-    if config.dict_validation and resolved_backend not in _DICT_VALIDATION_BACKENDS:
+    if config.dict_validation and config.backend not in _DICT_VALIDATION_BACKENDS:
         raise ValueError(
             f"--dict-validation is only supported by the "
             f"{', '.join(sorted(_DICT_VALIDATION_BACKENDS))} backend(s), "
-            f"but --backend is '{resolved_backend}'"
+            f"but --backend is '{config.backend}'"
         )
 
     # Orphaned dict flags without --dict-validation
@@ -288,6 +344,8 @@ def build_normalizer(
     Returns a ``mlnorm.normalizer.Normalizer`` instance.
 
     Raises:
+        ValueError: From ``validate_config()``, naming the option at fault
+            (e.g. a missing ``--lang`` or ``--backend``).
         ImportError: From the preflight check, naming the missing extra.
     """
     from mlnorm.normalizer import Normalizer
@@ -342,9 +400,11 @@ def build_normalizer(
     if config.dict_validation and not enhance:
         enhance = True
 
-    # Build kwargs, only passing non-None values so Normalizer defaults apply
+    # lang and backend are always passed (validate_config made sure they are
+    # set); the other options only when given, so Normalizer defaults apply.
     kwargs: dict = {
-        "lang": config.lang or "auto",
+        "lang": config.lang,
+        "backend": config.backend,
         "enhance": enhance,
     }
     if config.bias is not None:
@@ -359,8 +419,6 @@ def build_normalizer(
         kwargs["model_map"] = model_map
     if config.merge_repair is not None:
         kwargs["merge_repair"] = config.merge_repair
-    if config.backend is not None:
-        kwargs["backend"] = config.backend
     if backend_config is not None:
         kwargs["backend_config"] = backend_config
     if config.abstain_below is not None:

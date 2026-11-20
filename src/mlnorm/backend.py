@@ -771,6 +771,20 @@ def _load_entry_point_plugins() -> None:
         pass
 
 
+def has_backend(name: str) -> bool:
+    """
+    Whether *name* is a registered backend.
+
+    Looks the name up as :func:`make_backend` does: built-in backends first,
+    third-party entry-point plugins only when the name is not among them, so
+    checking a built-in name never imports an unrelated plugin.
+    """
+    _load_builtin_backends()
+    if name not in _REGISTRY:
+        _load_entry_point_plugins()
+    return name in _REGISTRY
+
+
 def make_backend(name: str, **cfg) -> Backend:
     """
     Instantiate a backend by registered name.
@@ -787,10 +801,7 @@ def make_backend(name: str, **cfg) -> Backend:
     Raises:
         ValueError: If no backend is registered under *name*.
     """
-    _load_builtin_backends()
-    if name not in _REGISTRY:
-        _load_entry_point_plugins()
-    if name not in _REGISTRY:
+    if not has_backend(name):
         available = ", ".join(sorted(_REGISTRY)) or "(none)"
         raise ValueError(
             f"Unknown backend: {name!r}. Available: {available}."

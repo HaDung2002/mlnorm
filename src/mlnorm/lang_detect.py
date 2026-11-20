@@ -82,7 +82,7 @@ def _check_langdetect():
             "lang='auto' requires the 'langdetect' package, which ships in "
             "the optional 'auto' extra. Install it with: "
             "pip install mlnorm[auto] — or pass an explicit language "
-            "(e.g. Normalizer(lang='en'))."
+            "(e.g. Normalizer(lang='en', backend=...))."
         )
     if not _SEED_SET:
         from langdetect import DetectorFactory

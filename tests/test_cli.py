@@ -68,42 +68,82 @@ def _parse(argv: list[str]) -> argparse.Namespace:
 
 class TestNormalizeArgs:
     def test_required_args_parsed(self):
-        args = _parse(["normalize", "--lang", "en", "--input", "in.txt"])
+        args = _parse(["normalize", "--lang", "en", "--backend", "ufal", "--input", "in.txt"])
         assert args.lang == "en"
         assert args.input == "in.txt"
 
     def test_output_defaults_to_none(self):
-        args = _parse(["normalize", "--lang", "en", "--input", "in.txt"])
+        args = _parse(["normalize", "--lang", "en", "--backend", "ufal", "--input", "in.txt"])
         assert args.output is None
 
     def test_format_default_text(self):
-        args = _parse(["normalize", "--lang", "en", "--input", "in.txt"])
+        args = _parse(["normalize", "--lang", "en", "--backend", "ufal", "--input", "in.txt"])
         assert args.format == "text"
 
     def test_format_jsonl(self):
-        args = _parse(["normalize", "--lang", "vi", "--input", "in.txt",
+        args = _parse(["normalize", "--lang", "vi", "--backend", "ufal", "--input", "in.txt",
                        "--format", "jsonl"])
         assert args.format == "jsonl"
 
     def test_alignment_flag(self):
-        args = _parse(["normalize", "--lang", "en", "--input", "in.txt",
+        args = _parse(["normalize", "--lang", "en", "--backend", "ufal", "--input", "in.txt",
                        "--alignment"])
         assert args.alignment is True
 
     def test_bias_parsed_as_float(self):
-        args = _parse(["normalize", "--lang", "en", "--input", "in.txt",
+        args = _parse(["normalize", "--lang", "en", "--backend", "ufal", "--input", "in.txt",
                        "--bias", "0.8"])
         assert args.bias == pytest.approx(0.8)
 
     def test_batch_size_default_none(self):
         """batch_size defaults to None (Normalizer applies its own default)."""
-        args = _parse(["normalize", "--lang", "en", "--input", "in.txt"])
+        args = _parse(["normalize", "--lang", "en", "--backend", "ufal", "--input", "in.txt"])
         assert args.batch_size is None
 
-    def test_backend_default_none(self):
-        """backend defaults to None (Normalizer applies its own default)."""
-        args = _parse(["normalize", "--lang", "en", "--input", "in.txt"])
-        assert args.backend is None
+    @pytest.mark.parametrize("argv", [
+        ["normalize", "--lang", "en", "--input", "in.txt"],
+        ["normalize-tokens", "--lang", "en", "--input", "in.jsonl",
+         "--output", "out.jsonl"],
+        ["normalize-dataset", "--lang", "en", "--input-dir", "d",
+         "--output-dir", "o", "--file-format", "text"],
+    ], ids=["normalize", "normalize-tokens", "normalize-dataset"])
+    def test_backend_is_required(self, argv, capsys):
+        """No default backend: the parser stops before anything runs."""
+        with pytest.raises(SystemExit) as exc:
+            _parse(argv)
+        assert exc.value.code == 2
+        assert "--backend" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("command", ["normalize", "normalize-tokens",
+                                         "normalize-dataset"])
+    def test_lang_is_required(self, command, capsys):
+        with pytest.raises(SystemExit) as exc:
+            _parse([command, "--backend", "mfr"])
+        assert exc.value.code == 2
+        assert "--lang" in capsys.readouterr().err
+
+    def test_unknown_backend_rejected_by_parser(self, capsys):
+        with pytest.raises(SystemExit) as exc:
+            _parse(["normalize", "--lang", "en", "--input", "in.txt",
+                    "--backend", "nope"])
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert "--backend" in err and "unknown backend 'nope'" in err
+        assert "mfr" in err   # names the registered choices
+
+    @pytest.mark.parametrize("lang", ["", "   "], ids=["empty", "blank"])
+    @pytest.mark.parametrize("argv", [
+        ["normalize", "--input", "in.txt"],
+        ["normalize-tokens", "--input", "in.jsonl", "--output", "out.jsonl"],
+        ["normalize-dataset", "--input-dir", "d", "--output-dir", "o",
+         "--file-format", "text"],
+    ], ids=["normalize", "normalize-tokens", "normalize-dataset"])
+    def test_empty_lang_rejected_by_parser(self, argv, lang, capsys):
+        with pytest.raises(SystemExit) as exc:
+            _parse([*argv, "--lang", lang, "--backend", "mfr"])
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert "argument --lang" in err and "Traceback" not in err
 
     def test_backend_llm(self):
         args = _parse(["normalize", "--lang", "en", "--input", "in.txt",
@@ -111,22 +151,67 @@ class TestNormalizeArgs:
         assert args.backend == "llm"
 
     def test_batch_lines_default(self):
-        args = _parse(["normalize", "--lang", "en", "--input", "in.txt"])
+        args = _parse(["normalize", "--lang", "en", "--backend", "ufal", "--input", "in.txt"])
         assert args.batch_lines == 64
 
     def test_batch_lines_override(self):
-        args = _parse(["normalize", "--lang", "en", "--input", "in.txt",
+        args = _parse(["normalize", "--lang", "en", "--backend", "ufal", "--input", "in.txt",
                        "--batch-lines", "8"])
         assert args.batch_lines == 8
 
     def test_document_flag(self):
-        args = _parse(["normalize", "--lang", "en", "--input", "in.txt",
+        args = _parse(["normalize", "--lang", "en", "--backend", "ufal", "--input", "in.txt",
                        "--document"])
         assert args.document is True
 
     def test_document_defaults_false(self):
-        args = _parse(["normalize", "--lang", "en", "--input", "in.txt"])
+        args = _parse(["normalize", "--lang", "en", "--backend", "ufal", "--input", "in.txt"])
         assert args.document is False
+
+
+class TestBackendNameLookup:
+    """
+    The parser looks a backend name up the way make_backend() does: built-in
+    backends first, third-party entry points only when the name is not there.
+    """
+
+    @pytest.fixture
+    def plugin_loads(self, monkeypatch):
+        """One fake ``mlnorm.backends`` entry point; returns the names loaded."""
+        import importlib.metadata
+        from mlnorm import backend as backend_mod
+
+        backend_mod._load_builtin_backends()
+        monkeypatch.setattr(backend_mod, "_REGISTRY", dict(backend_mod._REGISTRY))
+        monkeypatch.setattr(backend_mod, "_plugins_loaded", False)
+        loaded: list[str] = []
+
+        class FakeEntryPoint:
+            name = "fake-plugin"
+
+            def load(self):
+                loaded.append(self.name)
+                backend_mod.register_backend(self.name)(MagicMock)
+
+        def entry_points(*args, **kwargs):
+            return [FakeEntryPoint()] if kwargs.get("group") == "mlnorm.backends" else []
+
+        monkeypatch.setattr(importlib.metadata, "entry_points", entry_points)
+        return loaded
+
+    def test_builtin_backend_does_not_load_plugins(self, plugin_loads):
+        args = _parse(["normalize", "--lang", "en", "--backend", "mfr",
+                       "--input", "in.txt"])
+        validate_config(load_normalizer_config(args))
+        assert args.backend == "mfr"
+        assert plugin_loads == []
+
+    def test_plugin_backend_is_found_on_a_miss(self, plugin_loads):
+        args = _parse(["normalize", "--lang", "en", "--backend", "fake-plugin",
+                       "--input", "in.txt"])
+        validate_config(load_normalizer_config(args))
+        assert args.backend == "fake-plugin"
+        assert plugin_loads == ["fake-plugin"]
 
 
 class TestNormalizeCommandBatching:
@@ -211,11 +296,69 @@ class TestNormalizeCommandBatching:
         assert out == ["you ok"] * 3
 
 
+class TestNormalizeShorthand:
+    """``mlnorm --input …`` without a subcommand follows the same rule."""
+
+    def test_blank_lang_is_an_argument_error(self, tmp_path, capsys):
+        argv = ["mlnorm", "--lang", "  ", "--backend", "mfr",
+                "--input", str(tmp_path / "in.txt")]
+        with patch.object(sys, "argv", argv):
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert "argument --lang" in err and "Traceback" not in err
+
+    @pytest.mark.parametrize("given, missing", [
+        (["--lang", "en"], "--backend"),
+        (["--backend", "mfr"], "--lang"),
+        ([], "--lang, --backend"),
+    ])
+    def test_missing_choice_exits_before_reading(self, tmp_path, capsys,
+                                                 given, missing):
+        src = tmp_path / "in.txt"            # never created: checked first
+        argv = ["mlnorm", *given, "--input", str(src)]
+        with patch.object(sys, "argv", argv):
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert f"required for normalize: {missing}" in err
+        assert "Traceback" not in err
+
+    def test_explicit_choices_run_and_manifest_records_backend(self, tmp_path):
+        import json as _json
+        from mlnorm.resource_registry import reset_manifest
+
+        table_dir = tmp_path / "tbl"
+        table_dir.mkdir()
+        (table_dir / "mfr_en.json").write_text(
+            _json.dumps({"u": ["you", 9, 10]}), encoding="utf-8")
+        cfg = tmp_path / "backend.json"
+        cfg.write_text(_json.dumps({"table_dir": str(table_dir)}), encoding="utf-8")
+        src, dst = tmp_path / "in.txt", tmp_path / "out.txt"
+        src.write_text("u ok\n", encoding="utf-8")
+        manifest = tmp_path / "manifest.json"
+        argv = ["mlnorm", "--lang", "en", "--backend", "mfr",
+                "--backend-config", str(cfg), "--input", str(src),
+                "--output", str(dst), "--manifest", str(manifest)]
+        reset_manifest()
+        try:
+            with patch.object(sys, "argv", argv):
+                cli.main()
+        finally:
+            reset_manifest()
+        assert dst.read_text(encoding="utf-8").splitlines() == ["you ok"]
+        recorded = _json.loads(manifest.read_text(encoding="utf-8"))
+        assert recorded["backend_config"]["backend"] == "mfr"
+
+
 class TestCommandPreflight:
     """Every command that builds a Normalizer preflights its dependencies."""
 
     def _args(self, lang):
-        return _parse(["normalize", "--lang", lang, "--input", "in.txt"])
+        return _parse(["normalize", "--lang", lang, "--backend", "mfr",
+                       "--input", "in.txt"])
 
     def test_missing_tokenizer_reported_by_build(self):
         config = load_normalizer_config(self._args("th"))
@@ -280,7 +423,7 @@ class TestCompareArgs:
 class TestNormalizeTokensArgs:
     def test_required_args(self):
         args = _parse([
-            "normalize-tokens", "--lang", "vi",
+            "normalize-tokens", "--lang", "vi", "--backend", "ufal",
             "--input", "in.jsonl", "--output", "out.jsonl",
         ])
         assert args.lang == "vi"
@@ -289,7 +432,7 @@ class TestNormalizeTokensArgs:
 
     def test_split_sentences_flag(self):
         args = _parse([
-            "normalize-tokens", "--lang", "vi",
+            "normalize-tokens", "--lang", "vi", "--backend", "ufal",
             "--input", "in.jsonl", "--output", "out.jsonl",
             "--split-sentences",
         ])
@@ -297,7 +440,7 @@ class TestNormalizeTokensArgs:
 
     def test_split_sentences_default_false(self):
         args = _parse([
-            "normalize-tokens", "--lang", "vi",
+            "normalize-tokens", "--lang", "vi", "--backend", "ufal",
             "--input", "in.jsonl", "--output", "out.jsonl",
         ])
         assert args.split_sentences is False
@@ -312,7 +455,7 @@ class TestNormalizeTokensArgs:
 
     def test_batch_size_option(self):
         args = _parse([
-            "normalize-tokens", "--lang", "vi",
+            "normalize-tokens", "--lang", "vi", "--backend", "ufal",
             "--input", "in.jsonl", "--output", "out.jsonl",
             "--batch-size", "16",
         ])
@@ -326,7 +469,7 @@ class TestNormalizeTokensArgs:
 class TestNormalizeDatasetArgs:
     def test_required_args(self):
         args = _parse([
-            "normalize-dataset", "--lang", "en",
+            "normalize-dataset", "--lang", "en", "--backend", "ufal",
             "--input-dir", "data/raw", "--output-dir", "data/norm",
             "--file-format", "conllu",
         ])
@@ -338,7 +481,7 @@ class TestNormalizeDatasetArgs:
     def test_file_format_choices(self):
         for fmt in ("conllu", "csv", "vlsp-txt", "text"):
             args = _parse([
-                "normalize-dataset", "--lang", "en",
+                "normalize-dataset", "--lang", "en", "--backend", "ufal",
                 "--input-dir", "d", "--output-dir", "o",
                 "--file-format", fmt,
             ])
@@ -347,7 +490,7 @@ class TestNormalizeDatasetArgs:
     def test_invalid_file_format_raises(self):
         with pytest.raises(SystemExit):
             _parse([
-                "normalize-dataset", "--lang", "en",
+                "normalize-dataset", "--lang", "en", "--backend", "ufal",
                 "--input-dir", "d", "--output-dir", "o",
                 "--file-format", "xml",
             ])
@@ -374,7 +517,7 @@ class TestMainDispatch:
     def test_normalize_tokens_dispatched(self):
         with patch.object(_cmd_tokens, "_run_normalize_tokens") as mock_run:
             cli.main([
-                "normalize-tokens", "--lang", "vi",
+                "normalize-tokens", "--lang", "vi", "--backend", "ufal",
                 "--input", "in.jsonl", "--output", "out.jsonl",
             ])
             mock_run.assert_called_once()
@@ -413,7 +556,7 @@ class TestFeatureSetArgs:
     @staticmethod
     def _make_parser(feature_set: FeatureSet) -> argparse.ArgumentParser:
         p = argparse.ArgumentParser()
-        add_normalizer_arguments(p, feature_set, required_lang=False)
+        add_normalizer_arguments(p, feature_set, required=False)
         return p
 
     def _has_flag(self, parser: argparse.ArgumentParser, flag: str) -> bool:
@@ -511,16 +654,27 @@ class TestLoadNormalizerConfig:
 
 
 class TestBuildNormalizer:
-    def test_build_with_defaults(self):
-        """build_normalizer with minimal config produces a Normalizer."""
-        cfg = NormalizerConfig(lang="en")
+    def test_build_passes_the_explicit_choices(self):
+        """Minimal config: lang and backend are passed as given, the rest
+        is left to Normalizer's own defaults."""
+        cfg = NormalizerConfig(lang="en", backend="mfr")
         with patch("mlnorm.normalizer.Normalizer") as MockNz:
             build_normalizer(cfg)
             MockNz.assert_called_once()
             kwargs = MockNz.call_args[1]
             assert kwargs["lang"] == "en"
+            assert kwargs["backend"] == "mfr"
             assert "batch_size" not in kwargs  # None → omitted
-            assert "backend" not in kwargs     # None → omitted
+
+    @pytest.mark.parametrize("missing", ["lang", "backend"])
+    def test_build_without_a_choice_is_rejected(self, missing):
+        """No fallback to lang='auto' or backend='ufal' in the builder."""
+        cfg = dataclasses.replace(NormalizerConfig(lang="en", backend="mfr"),
+                                  **{missing: None})
+        with patch("mlnorm.normalizer.Normalizer") as MockNz:
+            with pytest.raises(ValueError, match=f"--{missing} is required"):
+                build_normalizer(cfg)
+            MockNz.assert_not_called()
 
     def test_build_passes_explicit_values(self):
         cfg = NormalizerConfig(
@@ -537,14 +691,14 @@ class TestBuildNormalizer:
             assert kwargs["abstain_below"] == 0.3
 
     def test_dict_validation_implies_enhance(self):
-        cfg = NormalizerConfig(lang="en", dict_validation=True)
+        cfg = NormalizerConfig(lang="en", backend="ufal", dict_validation=True)
         with patch("mlnorm.normalizer.Normalizer") as MockNz:
             build_normalizer(cfg)
             kwargs = MockNz.call_args[1]
             assert kwargs["enhance"] is True
 
     def test_dict_validation_injects_defaults(self):
-        cfg = NormalizerConfig(lang="en", dict_validation=True)
+        cfg = NormalizerConfig(lang="en", backend="ufal", dict_validation=True)
         with patch("mlnorm.normalizer.Normalizer") as MockNz:
             build_normalizer(cfg)
             kwargs = MockNz.call_args[1]
@@ -553,7 +707,7 @@ class TestBuildNormalizer:
             assert bc["oov_penalty"] == -5.0
 
     def test_model_path_creates_model_map(self):
-        cfg = NormalizerConfig(lang="en", model_path="/tmp/model")
+        cfg = NormalizerConfig(lang="en", backend="ufal", model_path="/tmp/model")
         with patch("mlnorm.normalizer.Normalizer") as MockNz:
             build_normalizer(cfg)
             kwargs = MockNz.call_args[1]
@@ -592,31 +746,44 @@ class TestConfigValidation:
     """Tests for validate_config() — fixes 1, 4, 6."""
 
     def test_batch_size_zero_rejected(self):
-        cfg = NormalizerConfig(lang="en", batch_size=0)
+        cfg = NormalizerConfig(lang="en", backend="ufal", batch_size=0)
         with pytest.raises(ValueError, match="batch-size must be >= 1"):
             validate_config(cfg)
 
     def test_batch_size_negative_rejected(self):
-        cfg = NormalizerConfig(lang="en", batch_size=-1)
+        cfg = NormalizerConfig(lang="en", backend="ufal", batch_size=-1)
         with pytest.raises(ValueError, match="batch-size must be >= 1"):
             validate_config(cfg)
 
     def test_batch_size_positive_ok(self):
-        cfg = NormalizerConfig(lang="en", batch_size=16)
+        cfg = NormalizerConfig(lang="en", backend="ufal", batch_size=16)
         validate_config(cfg)  # should not raise
 
     def test_model_path_with_lang_auto_rejected(self):
-        cfg = NormalizerConfig(lang="auto", model_path="/tmp/model")
+        cfg = NormalizerConfig(lang="auto", backend="ufal", model_path="/tmp/model")
         with pytest.raises(ValueError, match="--model-path requires an explicit --lang"):
             validate_config(cfg)
 
     def test_model_path_with_lang_none_rejected(self):
-        cfg = NormalizerConfig(lang=None, model_path="/tmp/model")
-        with pytest.raises(ValueError, match="--model-path requires an explicit --lang"):
+        # A missing language is rejected before the model-path rule applies.
+        cfg = NormalizerConfig(lang=None, backend="ufal", model_path="/tmp/model")
+        with pytest.raises(ValueError, match="--lang is required"):
+            validate_config(cfg)
+
+    @pytest.mark.parametrize("field", ["lang", "backend"])
+    def test_blank_choice_rejected(self, field):
+        cfg = dataclasses.replace(NormalizerConfig(lang="en", backend="mfr"),
+                                  **{field: "   "})
+        with pytest.raises(ValueError, match=f"--{field} is required"):
+            validate_config(cfg)
+
+    def test_unregistered_backend_rejected(self):
+        cfg = NormalizerConfig(lang="en", backend="nope")
+        with pytest.raises(ValueError, match="--backend 'nope' is not a registered"):
             validate_config(cfg)
 
     def test_model_path_with_explicit_lang_ok(self):
-        cfg = NormalizerConfig(lang="en", model_path="/tmp/model")
+        cfg = NormalizerConfig(lang="en", backend="ufal", model_path="/tmp/model")
         validate_config(cfg)  # should not raise
 
     def test_dict_validation_with_mfr_backend_rejected(self):
@@ -633,13 +800,14 @@ class TestConfigValidation:
         cfg = NormalizerConfig(lang="en", backend="ufal", dict_validation=True)
         validate_config(cfg)  # should not raise
 
-    def test_dict_validation_with_default_backend_ok(self):
-        """Default backend (None → ufal) allows dict_validation."""
+    def test_dict_validation_without_backend_rejected(self):
+        """No backend is no longer read as ufal, even for a UFAL-only flag."""
         cfg = NormalizerConfig(lang="en", dict_validation=True)
-        validate_config(cfg)  # should not raise
+        with pytest.raises(ValueError, match="--backend is required"):
+            validate_config(cfg)
 
     def test_orphaned_dict_path_warns(self):
-        cfg = NormalizerConfig(lang="en", dict_path="/tmp/dict.jsonl")
+        cfg = NormalizerConfig(lang="en", backend="ufal", dict_path="/tmp/dict.jsonl")
         import logging
         with patch.object(logging.getLogger("mlnorm.cli.normalizer_config"),
                           "warning") as mock_warn:
@@ -648,7 +816,7 @@ class TestConfigValidation:
             assert "--dict-path" in mock_warn.call_args[0][1]
 
     def test_orphaned_lambda_freq_warns(self):
-        cfg = NormalizerConfig(lang="en", lambda_freq=0.8)
+        cfg = NormalizerConfig(lang="en", backend="ufal", lambda_freq=0.8)
         import logging
         with patch.object(logging.getLogger("mlnorm.cli.normalizer_config"),
                           "warning") as mock_warn:
@@ -657,7 +825,7 @@ class TestConfigValidation:
             assert "--lambda-freq" in mock_warn.call_args[0][1]
 
     def test_no_warning_when_dict_validation_set(self):
-        cfg = NormalizerConfig(lang="en", dict_validation=True,
+        cfg = NormalizerConfig(lang="en", backend="ufal", dict_validation=True,
                                dict_path="/tmp/dict.jsonl", lambda_freq=0.8)
         import logging
         with patch.object(logging.getLogger("mlnorm.cli.normalizer_config"),
@@ -673,7 +841,7 @@ class TestYamlValidation:
         yaml_file = tmp_path / "bad.yaml"
         yaml_file.write_text("- item1\n- item2\n")
         cfg = NormalizerConfig(
-            lang="en", backend_config_path=str(yaml_file),
+            lang="en", backend="ufal", backend_config_path=str(yaml_file),
         )
         with pytest.raises(ValueError, match="must contain a YAML mapping"):
             build_normalizer(cfg)
@@ -682,7 +850,7 @@ class TestYamlValidation:
         yaml_file = tmp_path / "bad.yaml"
         yaml_file.write_text("just a string\n")
         cfg = NormalizerConfig(
-            lang="en", backend_config_path=str(yaml_file),
+            lang="en", backend="ufal", backend_config_path=str(yaml_file),
         )
         with pytest.raises(ValueError, match="must contain a YAML mapping"):
             build_normalizer(cfg)
@@ -690,7 +858,7 @@ class TestYamlValidation:
     def test_yaml_mapping_ok(self, tmp_path):
         yaml_file = tmp_path / "good.yaml"
         yaml_file.write_text("key: value\n")
-        cfg = NormalizerConfig(lang="en", backend_config_path=str(yaml_file))
+        cfg = NormalizerConfig(lang="en", backend="ufal", backend_config_path=str(yaml_file))
         with patch("mlnorm.normalizer.Normalizer") as MockNz:
             build_normalizer(cfg)
             kwargs = MockNz.call_args[1]
@@ -700,7 +868,7 @@ class TestYamlValidation:
         """Empty YAML → None, which is fine (no backend_config passed)."""
         yaml_file = tmp_path / "empty.yaml"
         yaml_file.write_text("")
-        cfg = NormalizerConfig(lang="en", backend_config_path=str(yaml_file))
+        cfg = NormalizerConfig(lang="en", backend="ufal", backend_config_path=str(yaml_file))
         with patch("mlnorm.normalizer.Normalizer") as MockNz:
             build_normalizer(cfg)
             kwargs = MockNz.call_args[1]

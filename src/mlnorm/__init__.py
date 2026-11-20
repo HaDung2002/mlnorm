@@ -8,7 +8,7 @@ Primary API::
 
     from mlnorm import Normalizer
 
-    nz = Normalizer(lang="en")
+    nz = Normalizer(lang="en", backend="ufal")
     result = nz.normalize("u wanna go?")
     print(result.text)  # "you want to go?"
 

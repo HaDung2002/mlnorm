@@ -403,13 +403,13 @@ class TestOptionValidation:
         from mlnorm.cli.normalizer_config import NormalizerConfig, validate_config
 
         with pytest.raises(ValueError, match="--bias"):
-            validate_config(NormalizerConfig(lang="en", bias=bias))
+            validate_config(NormalizerConfig(lang="en", backend="ufal", bias=bias))
 
     @pytest.mark.parametrize("bias", [0.5, 1.0, 2.0])
     def test_usable_bias_is_accepted(self, bias):
         from mlnorm.cli.normalizer_config import NormalizerConfig, validate_config
 
-        validate_config(NormalizerConfig(lang="en", bias=bias))
+        validate_config(NormalizerConfig(lang="en", backend="ufal", bias=bias))
 
     def test_warmup_auto_does_not_load_a_language_named_auto(self):
         """'auto' is a detection setting; no checkpoint answers to that name."""

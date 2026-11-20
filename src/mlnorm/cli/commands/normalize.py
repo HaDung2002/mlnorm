@@ -33,14 +33,18 @@ def _add_normalize_args(parser: argparse.ArgumentParser, required: bool = True) 
     parser.add_argument("--manifest", type=str, default=None,
                         help="Write a run manifest JSON file recording "
                              "resource versions used")
-    add_normalizer_arguments(parser, FeatureSet.NORMALIZE, required_lang=required)
+    add_normalizer_arguments(parser, FeatureSet.NORMALIZE, required=required)
 
 
 def _run_normalize(args: argparse.Namespace) -> None:
     # Validate required args (may be missing when called from root parser
-    # with required=False)
-    if not getattr(args, "lang", None) or not getattr(args, "input", None):
-        print("error: --lang and --input are required for normalize", file=sys.stderr)
+    # with required=False, i.e. ``mlnorm --input ...`` without a subcommand)
+    missing = [flag for flag, dest in (("--lang", "lang"), ("--backend", "backend"),
+                                       ("--input", "input"))
+               if not getattr(args, dest, None)]
+    if missing:
+        print(f"error: the following arguments are required for normalize: "
+              f"{', '.join(missing)}", file=sys.stderr)
         sys.exit(2)
 
     config = load_normalizer_config(args)
@@ -143,7 +147,7 @@ def _run_normalize(args: argparse.Namespace) -> None:
         manifest = get_current_manifest()
         manifest.languages = sorted(resolved_langs) if resolved_langs else [args.lang]
         manifest.backend_config = {
-            "backend": config.backend or "ufal",
+            "backend": config.backend,
             "bias": config.bias,
             "casing": config.casing,
             "enhance": config.enhance,

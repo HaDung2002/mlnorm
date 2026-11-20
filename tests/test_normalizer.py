@@ -118,11 +118,39 @@ def _make_string_backend(response: str) -> MagicMock:
 # ---------------------------------------------------------------------------
 
 class TestNormalizerInit:
-    def test_default_attributes(self):
-        nz = Normalizer(lang="en")
+    def test_explicit_choices_stored_and_backend_lazy(self):
+        nz = Normalizer(lang="en", backend="ufal")
         assert nz.default_lang == "en"
         assert nz._backend_name == "ufal"
         assert nz._backend is None  # lazy
+
+    def test_lang_is_required(self):
+        with pytest.raises(TypeError, match="lang"):
+            Normalizer(backend="mfr")
+
+    def test_backend_is_required(self):
+        # No default backend: a call naming only the language does not fall
+        # back to UFAL (which would need PyTorch for an MFR user).
+        with pytest.raises(TypeError, match="backend"):
+            Normalizer(lang="en")
+        with pytest.raises(TypeError, match="backend"):
+            Normalizer("en")
+
+    def test_lang_positional_backend_keyword(self):
+        nz = Normalizer("vi", backend="mfr")
+        assert (nz.default_lang, nz._backend_name) == ("vi", "mfr")
+        with pytest.raises(TypeError):
+            Normalizer("vi", "mfr")   # backend is keyword-only
+
+    @pytest.mark.parametrize("lang", [None, "", "  "])
+    def test_empty_lang_rejected(self, lang):
+        with pytest.raises(ValueError, match="needs a language"):
+            Normalizer(lang=lang, backend="mfr")
+
+    @pytest.mark.parametrize("backend", [None, "", "  "])
+    def test_empty_backend_rejected(self, backend):
+        with pytest.raises(ValueError, match="needs a backend"):
+            Normalizer(lang="en", backend=backend)
 
     def test_custom_backend_stored(self):
         nz = Normalizer(lang="en", backend="mfr")
@@ -135,7 +163,7 @@ class TestNormalizerInit:
 
     def test_lang_auto_without_text_raises(self):
         """lang='auto' with no text (e.g. empty string) raises ValueError."""
-        nz = Normalizer(lang="auto")
+        nz = Normalizer(lang="auto", backend="ufal")
         nz._backend = _make_token_backend({})
         with pytest.raises(ValueError, match="requires input text"):
             nz.normalize("")
@@ -144,7 +172,7 @@ class TestNormalizerInit:
                         reason="needs langdetect: pip install 'mlnorm[auto]'")
     def test_lang_auto_detects_language(self):
         """lang='auto' detects the language from the input text."""
-        nz = Normalizer(lang="auto")
+        nz = Normalizer(lang="auto", backend="ufal")
         profile = nz._resolve_profile(text="hello world this is a test")
         assert profile.lang == "en"
 
@@ -155,7 +183,7 @@ class TestNormalizerInit:
 
 class TestNormalizeTokenBackend:
     def _make_nz(self, outputs: dict) -> Normalizer:
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _make_token_backend(outputs)
         return nz
 
@@ -235,7 +263,7 @@ class TestNormalizeStringBackend:
         assert result.text_source == "backend"
 
     def test_token_backend_result_is_reconstructed(self):
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _make_token_backend({})
         result = nz.normalize("hello world")
         assert result.text_source == "reconstruction"
@@ -248,20 +276,20 @@ class TestNormalizeStringBackend:
 
 class TestNormalizeBatch:
     def test_batch_returns_list(self):
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _make_token_backend({})
         results = nz.normalize_batch(["hello", "world"])
         assert isinstance(results, list)
         assert len(results) == 2
 
     def test_batch_each_result_is_normalization_result(self):
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _make_token_backend({"u": "you"})
         results = nz.normalize_batch(["u", "hello"])
         assert all(isinstance(r, NormalizationResult) for r in results)
 
     def test_batch_empty_list(self):
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _make_token_backend({})
         results = nz.normalize_batch([])
         assert results == []
@@ -273,7 +301,7 @@ class TestNormalizeBatch:
 
 class TestEnsureBackend:
     def test_lazy_init_called_once(self):
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         mock_backend = _make_token_backend({})
         with patch("mlnorm.normalizer.make_backend", return_value=mock_backend) as mb:
             nz._ensure_backend()
@@ -303,7 +331,7 @@ class TestEnsureBackend:
 
 class TestNormalizeTokens:
     def test_normalize_tokens_returns_same_shape(self):
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _make_token_backend({})
         sentences = [["hello", "world"], ["foo"]]
         norm_sents, alignment = nz.normalize_tokens(sentences, lang="en")
@@ -312,14 +340,14 @@ class TestNormalizeTokens:
         assert len(norm_sents[1]) == 1
 
     def test_normalize_tokens_identity(self):
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _make_token_backend({})
         sentences = [["hello", "world"]]
         norm_sents, _ = nz.normalize_tokens(sentences, lang="en")
         assert norm_sents[0] == ["hello", "world"]
 
     def test_normalize_tokens_applies_normalization(self):
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _make_token_backend({"u": "you"})
         norm_sents, _ = nz.normalize_tokens([["u", "hello"]], lang="en")
         assert norm_sents[0][0] == "you"
@@ -327,7 +355,7 @@ class TestNormalizeTokens:
 
     def test_force_token_mode_set(self):
         """normalize_tokens() must set force_token_mode=True in PredictOptions."""
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         captured_options: list[PredictOptions] = []
 
         mock_backend = MagicMock(spec=Backend)
@@ -357,7 +385,7 @@ class TestNormalizeTokens:
         assert captured_options[0].force_token_mode is True
 
     def test_normalize_tokens_returns_alignment_records(self):
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _make_token_backend({})
         _, alignment = nz.normalize_tokens([["hello"]], lang="en")
         assert isinstance(alignment, list)
@@ -370,7 +398,7 @@ class TestNormalizeTokens:
 class TestAlignmentProvenance:
     def test_alignment_records_include_provenance(self):
         """Alignment records should contain score, backend, candidate_source, abstained."""
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _make_token_backend({"u": "you"})
         _, alignment = nz.normalize_tokens([["u", "ok"]], lang="en")
         assert len(alignment) == 1
@@ -388,7 +416,7 @@ class TestAlignmentProvenance:
 
     def test_alignment_records_unchanged_token(self):
         """Unchanged tokens should also have provenance fields."""
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _make_token_backend({})
         _, alignment = nz.normalize_tokens([["hello"]], lang="en")
         tok = alignment[0]["tokens"][0]
@@ -477,7 +505,7 @@ class TestBackendContractValidation:
     """
 
     def _nz(self, predict_fn) -> Normalizer:
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _broken_backend(predict_fn)
         return nz
 
@@ -564,12 +592,12 @@ class TestBackendContractValidation:
             return [[TokenPrediction(0, [Candidate("X", 1.0, "x")], "broken")]
                     for _ in sentences]
 
-        nz = Normalizer(lang="en", validate_backend_output=False)
+        nz = Normalizer(lang="en", backend="ufal", validate_backend_output=False)
         nz._backend = _broken_backend(predict)
         assert nz.normalize("hello world").text == "X"  # truncated, as before
 
     def test_valid_backend_passes(self):
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _make_token_backend({"u": "you"})
         assert nz.normalize("u hello").text == "you hello"
 
@@ -601,7 +629,7 @@ class _CountingBackend(Backend):
 
 class TestNormalizeBatchFusion:
     def _nz(self):
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _CountingBackend()
         return nz
 
@@ -654,7 +682,7 @@ class _ContextAwareBackend(_CountingBackend):
 
 class TestDocumentContext:
     def test_document_context_delivered_when_supported(self):
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _ContextAwareBackend()
         nz.normalize_document(["first line", "second line"])
         ctx = nz._backend.last_context
@@ -664,13 +692,13 @@ class TestDocumentContext:
 
     def test_no_context_for_batch(self):
         """normalize_batch inputs are independent — no document context."""
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _ContextAwareBackend()
         nz.normalize_batch(["first line", "second line"])
         assert nz._backend.last_context is None
 
     def test_no_context_for_backends_without_capability(self):
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _CountingBackend()  # supports_document_context=False
         nz.normalize_document(["first line", "second line"])
         assert nz._backend.last_context is None
@@ -708,13 +736,13 @@ class _MultiCandidateBackend(Backend):
 
 class TestReturnCandidates:
     def test_alternatives_empty_by_default(self):
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _MultiCandidateBackend()
         result = nz.normalize("hello")
         assert result.tokens[0].alternatives == []
 
     def test_alternatives_present_when_requested(self):
-        nz = Normalizer(lang="en", return_candidates=True)
+        nz = Normalizer(lang="en", backend="ufal", return_candidates=True)
         nz._backend = _MultiCandidateBackend()
         result = nz.normalize("hello")
         assert [c.text for c in result.tokens[0].alternatives] == ["hello"]
@@ -730,7 +758,7 @@ class TestReturnCandidates:
                 for sent in sentences
             ]
 
-        nz = Normalizer(lang="en", return_candidates=True)
+        nz = Normalizer(lang="en", backend="ufal", return_candidates=True)
         nz._backend = _broken_backend(predict)
         nz.normalize("hello")
         assert captured[0].return_candidates is True
@@ -774,7 +802,7 @@ class _NonBatchableBackend(Backend):
 
 class TestBatchableCapability:
     def _nz(self):
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _NonBatchableBackend()
         return nz
 
@@ -797,7 +825,7 @@ class TestBatchableCapability:
         assert out == [["A", "B"], ["C"]]
 
     def test_batchable_backend_still_pooled(self):
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _CountingBackend()  # batchable=True
         nz.normalize_batch(["a b", "c d", "e f"])
         assert nz._backend.calls == [3]
@@ -816,7 +844,7 @@ class TestAlignmentNumberingAcrossCalls:
     """
 
     def _nz(self):
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _CountingBackend()
         return nz
 
@@ -849,7 +877,7 @@ class TestAlignmentNumberingAcrossCalls:
 
 class TestDocumentSession:
     def _nz(self):
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _ContextAwareBackend()
         return nz
 
@@ -916,7 +944,7 @@ class TestDocumentSession:
                     ))
                 return super().predict(sentences, lang, options, context)
 
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _Recording()
         langs = iter(["en", "vi", "en", "vi"])
         nz._resolve_profile = (
@@ -949,7 +977,7 @@ class TestReturnCandidatesEnforced:
                 for sent in sentences
             ]
 
-        nz = Normalizer(lang="en")
+        nz = Normalizer(lang="en", backend="ufal")
         nz._backend = _broken_backend(predict)
         with pytest.raises(BackendContractError, match="return_candidates is False"):
             nz.normalize("hello")
@@ -968,7 +996,7 @@ class TestReturnCandidatesEnforced:
                 for sent in sentences
             ]
 
-        nz = Normalizer(lang="en", return_candidates=True)
+        nz = Normalizer(lang="en", backend="ufal", return_candidates=True)
         nz._backend = _broken_backend(predict)
         assert nz.normalize("hello").text == "x"
 

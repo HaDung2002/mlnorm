@@ -542,7 +542,7 @@ class ModelRegistry:
         raise RuntimeError(
             f"No checkpoint available for language '{lang}'. "
             f"The HuggingFace checkpoint for this language has not been published yet. "
-            f"Provide a local path via model_map (e.g. Normalizer(model_map={{'{lang}': '/path/to/checkpoint'}}))."
+            f"Provide a local path via model_map (e.g. Normalizer(lang='{lang}', backend='ufal', model_map={{'{lang}': '/path/to/checkpoint'}}))."
         )
 
     def get_model(self, model_id: Optional[str], lang: str) -> T5ForConditionalGeneration:

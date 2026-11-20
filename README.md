@@ -42,7 +42,7 @@ python -m pip install .              # core: MFR and Cascade backends
 python -m pip install '.[ufal]'      # add extras as needed, e.g. the UFAL backend
 ```
 
-The core package depends only on `huggingface_hub` and runs the MFR and Cascade backends with an explicit `lang=`. The default `Normalizer()` uses the UFAL backend, which needs the `ufal` extra. Optional extras:
+The core package depends only on `huggingface_hub` and runs the MFR and Cascade backends. Every `Normalizer` and normalization command names its language and backend explicitly (`lang=`/`backend=`, `--lang`/`--backend`); there is no default backend. The UFAL backend needs the `ufal` extra. Optional extras:
 
 | Extra | Adds |
 |-------|------|
@@ -57,6 +57,8 @@ The core package depends only on `huggingface_hub` and runs the MFR and Cascade 
 | `dev` | pytest, pytest-cov, jsonschema, sacrebleu |
 
 `Normalizer.check_requirements()`, run automatically by `mlnorm normalize`, names any missing extra before work starts.
+
+**Upgrading code that relied on the old UFAL default.** Earlier versions used the UFAL backend when none was named. Name it now: `Normalizer("en")` becomes `Normalizer("en", backend="ufal")`, and CLI commands such as `mlnorm normalize --lang en --input posts.txt` gain `--backend ufal`.
 
 ## Quick start (offline)
 
@@ -100,7 +102,7 @@ mlnorm normalize --lang en --backend mfr --backend-config mfr.yaml --input posts
 ## Backends and resources
 
 - **MFR** (core). Most-frequent-replacement lookup in a normalization dictionary (`*.normdict.json`), set with `normdict_paths` or `normdict_dir`. An explicitly configured path always takes precedence over a downloaded resource. Build dictionaries with `mlnorm dict-build` and check them with `mlnorm dict-verify --strict`.
-- **UFAL** (`ufal` extra; the default backend). ByT5 checkpoints listed under [Language profiles](#language-profiles), with their verification status, at pinned revisions, downloaded from the Hugging Face Hub on first use and cached. To run offline, fetch them first, e.g. `mlnorm download --backend ufal --lang en`.
+- **UFAL** (`ufal` extra). ByT5 checkpoints listed under [Language profiles](#language-profiles), with their verification status, at pinned revisions, downloaded from the Hugging Face Hub on first use and cached. To run offline, fetch them first, e.g. `mlnorm download --backend ufal --lang en`.
 - **LLM** (`llm` extra). OpenAI-compatible chat APIs, including local servers. The API key comes from the provider's environment variable (e.g. `OPENAI_API_KEY`) or an `api_key_file`; never commit a key. The CLI takes LLM settings through `--backend-config` (also needs the `yaml` extra).
 - **Cascade** (core). Runs backends in order, e.g. a confident MFR lookup first and another backend for the rest.
 

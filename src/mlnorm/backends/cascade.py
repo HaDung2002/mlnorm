@@ -12,6 +12,7 @@ for backends like UFAL that need it).
 Example configuration::
 
     Normalizer(
+        lang="en",
         backend="cascade",
         backend_config={
             "stages": [

@@ -49,7 +49,7 @@ class _UppercasingBackend(Backend):
 
 @pytest.fixture
 def nz():
-    normalizer = Normalizer(lang="en")
+    normalizer = Normalizer(lang="en", backend="ufal")
     normalizer._backend = _UppercasingBackend()
     return normalizer
 

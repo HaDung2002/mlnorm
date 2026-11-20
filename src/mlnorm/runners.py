@@ -10,7 +10,7 @@ Usage:
     from mlnorm import Normalizer
     from mlnorm.runners import normalize_dataset, normalize_tokens_file
 
-    nz = Normalizer(lang="vi")
+    nz = Normalizer(lang="vi", backend="ufal")
     normalize_dataset(nz, "data/raw", "data/norm", "conllu")
     normalize_tokens_file(nz, "in.jsonl", "out.jsonl")
 """
@@ -78,7 +78,7 @@ def normalize_dataset(
         Total number of text records normalized.
 
     Usage:
-        nz = Normalizer(lang="vi")
+        nz = Normalizer(lang="vi", backend="ufal")
         n = normalize_dataset(nz, "data/raw", "data/norm", "conllu")
         print(f"Normalized {n} sentences")
 
