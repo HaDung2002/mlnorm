@@ -1,0 +1,428 @@
+"""
+Result checkpoints for ``normalize_tokens_file`` (resume after a failure).
+
+A checkpoint is an append-only JSONL file, separate from the output, that
+holds the *final* normalized tokens of every record in each runner batch that
+finished, bound to the exact input position and record:
+
+    {"format": "mlnorm-token-checkpoint/1", "binding": {...}, ...}   header
+    {"n": 0, "sid": 17, "record_sha256": "...", "tokens": [...]}      record
+    {"n": 1, ...}
+    {"commit": 1, "records": 2, "digest": "...", "session": "...", ...}
+
+The resume unit is the runner batch (``--batch-sentences``/``--batch-tokens``
+records). A batch's records are appended and fsynced first; only then is its
+commit line appended and fsynced. Only records covered by a commit line whose
+count and running SHA-256 (over every record line so far, in order) verify
+are *committed*. Records after the last commit — a batch cut off by a crash,
+or a torn last line — were never committed and are ignored; their valid
+responses may still be in the job's LLM cache. A complete commit line that
+does not verify, or a damaged line before the last valid commit, means the
+checkpoint cannot be trusted: reading fails and nothing is guessed.
+
+Each record carries its 0-based input position ``n`` and the SHA-256 of the
+input record (canonical JSON), and the header binds the checkpoint to the
+input file's SHA-256, the output path, the runner options and the backend's
+output-affecting settings. A resume is refused when any of them differ.
+
+Resuming copies the committed prefix verbatim into a *new* checkpoint (one
+pass, once), so the source checkpoint is never modified and every attempt
+has its own file; the new checkpoint then grows by appending.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import fcntl
+import hashlib
+import json
+import os
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from mlnorm.output_validity import check_output_tokens, nul_slot
+
+CHECKPOINT_FORMAT = "mlnorm-token-checkpoint/1"
+
+#: Backend settings that do not change what a response means: credentials,
+#: where the cache lives, and transport/parallelism knobs. Everything else in
+#: the backend config is part of the compatibility binding.
+OPERATIONAL_KEYS = frozenset({
+    "api_key", "api_key_file", "cache", "cache_path", "concurrency",
+    "timeout_s", "max_retries",
+})
+
+
+class CheckpointError(ValueError):
+    """A checkpoint that cannot be used: incompatible, damaged or busy."""
+
+
+def version_transitions() -> dict:
+    """
+    The only version changes a resume accepts: ``{field: (old, new)}`` under
+    ``identity.backend.versions``. ``src_recovery`` did not exist before
+    ``token-slots-src-recovery/1`` (recovery changed only the schema), and
+    ``src_b64_recovery`` not before ``token-slots-src-b64-recovery/1`` (a
+    quote-holding src was recovered with the plain note), so an old binding
+    without either may continue under exactly that version. Both decide only
+    how a rejected reply is retried; every accepted reply still passed the
+    same validator. ``recovery_schedule`` (``token-slots-recovery-schedule/1``)
+    likewise only adds one recovery attempt in a narrow case. Nothing else is
+    relaxed.
+    """
+    from mlnorm.backends.llm.prompts import (
+        TOKEN_RECOVERY_SCHEDULE_VERSION, TOKEN_SRC_B64_RECOVERY_VERSION, TOKEN_SRC_RECOVERY_VERSION,
+    )
+    return {"src_recovery": (None, TOKEN_SRC_RECOVERY_VERSION),
+            "src_b64_recovery": (None, TOKEN_SRC_B64_RECOVERY_VERSION),
+            "recovery_schedule": (None, TOKEN_RECOVERY_SCHEDULE_VERSION)}
+
+
+def _versions(binding: Any) -> Optional[dict]:
+    """The backend versions in a binding: identity.backend.versions (CLI) or identity.versions."""
+    identity = binding.get("identity") if isinstance(binding, dict) else None
+    if isinstance(identity, dict) and isinstance(identity.get("backend"), dict):
+        identity = identity["backend"]
+    versions = identity.get("versions") if isinstance(identity, dict) else None
+    return versions if isinstance(versions, dict) else None
+
+
+def _apply_transitions(stored: Any, current: dict) -> tuple[dict, list[dict]]:
+    """*current* with each allowed transition from *stored* undone, and the list applied."""
+    stored_v, current_v = _versions(stored), _versions(current)
+    if stored_v is None or current_v is None:
+        return current, []
+    applied = []
+    for name, (old, new) in version_transitions().items():
+        if name not in stored_v and old is None and current_v.get(name) == new:
+            applied.append({"field": name, "from": old, "to": new})
+    if not applied:
+        return current, []
+    adjusted = json.loads(json.dumps(current))
+    for t in applied:
+        del _versions(adjusted)[t["field"]]
+    return adjusted, applied
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _jsonable(value: Any) -> Any:
+    """What *value* reads back as from JSON, so stored and fresh compare equal."""
+    return json.loads(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str))
+
+
+def record_sha256(record: dict) -> str:
+    """SHA-256 of an input record: canonical JSON, IDs and metadata included."""
+    text = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def backend_identity(nz, config_snapshot: Optional[dict] = None) -> dict:
+    """
+    The backend's output-affecting settings, for the binding.
+
+    Uses the resolved config object when the backend has one (LLM: every
+    ``LlmConfig`` field but :data:`OPERATIONAL_KEYS`), else the backend config
+    file's content. For the LLM backend the prompt, protocol and schema
+    versions are included: a new prompt makes old and new answers
+    incompatible. Source code is deliberately not hashed — resuming after a
+    bug fix is the point.
+    """
+    backend = nz._ensure_backend()
+    cfg = getattr(backend, "cfg", None)
+    if dataclasses.is_dataclass(cfg) and not isinstance(cfg, type):
+        config = {k: v for k, v in dataclasses.asdict(cfg).items()
+                  if k not in OPERATIONAL_KEYS}
+    elif isinstance(config_snapshot, dict):
+        content = config_snapshot.get("content", config_snapshot)
+        config = ({k: v for k, v in content.items() if k not in OPERATIONAL_KEYS}
+                  if isinstance(content, dict) else content)
+    else:
+        config = None
+    identity: dict = {"backend": getattr(backend, "name", type(backend).__name__),
+                      "config": config}
+    if identity["backend"] == "llm":
+        from mlnorm.backends.llm.parsing import (
+            TOKEN_SCHEMA_VERSION, TOKEN_TARGET_SCHEMA_VERSION,
+        )
+        from mlnorm.backends.llm.prompts import TOKEN_PROMPT_VERSION, TOKEN_PROTOCOL
+        from mlnorm.backends.llm.prompts import (
+            TOKEN_RECOVERY_SCHEDULE_VERSION, TOKEN_SRC_B64_RECOVERY_VERSION, TOKEN_SRC_RECOVERY_VERSION,
+        )
+        identity["versions"] = {
+            "prompt": TOKEN_PROMPT_VERSION, "protocol": TOKEN_PROTOCOL,
+            "schema": TOKEN_SCHEMA_VERSION, "recovery_schema": TOKEN_TARGET_SCHEMA_VERSION,
+            "src_recovery": TOKEN_SRC_RECOVERY_VERSION,
+            "src_b64_recovery": TOKEN_SRC_B64_RECOVERY_VERSION,
+            "recovery_schedule": TOKEN_RECOVERY_SCHEDULE_VERSION,
+        }
+    return _jsonable(identity)
+
+
+def _differences(stored: Any, current: Any, prefix: str = "", partial: bool = False) -> list[str]:
+    """Dotted names of the fields that differ; *partial* checks only *current*'s keys."""
+    if isinstance(stored, dict) and isinstance(current, dict):
+        out: list[str] = []
+        for key in sorted(set(current) if partial else set(stored) | set(current)):
+            name = f"{prefix}.{key}" if prefix else str(key)
+            if key not in stored or key not in current:
+                out.append(name)
+            else:
+                out.extend(_differences(stored[key], current[key], name, partial))
+        return out
+    return [] if stored == current else [prefix or "(value)"]
+
+
+@dataclasses.dataclass
+class CommittedPrefix:
+    """The verified, committed part of a checkpoint."""
+
+    path: str
+    header: dict
+    records: list[dict]              # {"n", "sid", "record_sha256", "tokens"}
+    commits: list[dict]
+    lines: list[bytes]               # verbatim committed record + commit lines
+    hasher: Any                      # running SHA-256 after the last commit
+    ignored_tail_lines: int = 0      # uncommitted lines after the last commit
+    #: Allowed version transitions applied when this checkpoint was read
+    #: (its records were produced under the "from" version).
+    transitions: list = dataclasses.field(default_factory=list)
+
+    def sessions(self) -> list[dict]:
+        """Which attempt committed what: session, records and trace reference."""
+        out: dict[str, dict] = {}
+        for c in self.commits:
+            s = out.setdefault(c.get("session"), {
+                "session": c.get("session"), "checkpoint": c.get("checkpoint"),
+                "commits": 0, "records": 0, "trace": [],
+            })
+            s["commits"] += 1
+            s["records"] = c["records"]
+            if c.get("trace") and c["trace"] not in s["trace"]:
+                s["trace"].append(c["trace"])
+        for s in out.values():
+            if not s["trace"]:
+                s["trace"] = None
+        return list(out.values())
+
+
+def read_checkpoint(path: str, binding: dict, *, partial: bool = False) -> CommittedPrefix:
+    """
+    Read and verify *path* against *binding*; return its committed prefix.
+
+    With *partial*, only the fields present in *binding* are compared (the
+    RAW runner's preflight, which knows the input, output and versions but
+    not the CLI's full settings; the CLI then checks everything).
+
+    Takes a shared lock for the read: a checkpoint another process holds for
+    writing is refused rather than read half-way.
+
+    Raises:
+        CheckpointError: Missing, busy, incompatible or damaged checkpoint.
+    """
+    try:
+        f = open(path, "rb")
+    except OSError as exc:
+        raise CheckpointError(f"checkpoint {path} cannot be opened ({exc.strerror})") from None
+    with f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise CheckpointError(
+                f"checkpoint {path} is being written by another process") from None
+        raw = f.read()
+    lines = raw.split(b"\n")
+    tail = lines.pop()                    # b"" if the file ends with a newline
+    if not lines:
+        raise CheckpointError(f"checkpoint {path} has no complete header line")
+    try:
+        header = json.loads(lines[0])
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise CheckpointError(f"checkpoint {path}: header is not valid JSON") from None
+    if not isinstance(header, dict) or header.get("format") != CHECKPOINT_FORMAT:
+        raise CheckpointError(
+            f"checkpoint {path}: format {header.get('format') if isinstance(header, dict) else None!r}, "
+            f"expected {CHECKPOINT_FORMAT!r}")
+    current, transitions = _apply_transitions(header.get("binding"), _jsonable(binding))
+    changed = _differences(header.get("binding"), current, partial=partial)
+    if changed:
+        raise CheckpointError(
+            f"checkpoint {path} is incompatible with this run: "
+            f"{', '.join(changed[:8])}{' ...' if len(changed) > 8 else ''} differ(s). "
+            f"Start a fresh run.")
+
+    hasher = hashlib.sha256()
+    committed: list[dict] = []
+    committed_lines: list[bytes] = []
+    commits: list[dict] = []
+    pending: list[tuple[dict, bytes]] = []
+    pending_hasher = hasher.copy()
+    bad_at: Optional[int] = None
+    body = lines[1:]
+    for i, line in enumerate(body):
+        try:
+            item = json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            item = None
+        is_record = (isinstance(item, dict) and set(item) == {"n", "sid", "record_sha256", "tokens"}
+                     and isinstance(item["n"], int) and isinstance(item["tokens"], list)
+                     and all(isinstance(t, str) for t in item["tokens"]))
+        is_commit = isinstance(item, dict) and "commit" in item
+        if is_record:
+            if item["n"] != len(committed) + len(pending):
+                bad_at = i
+                break
+            pending.append((item, line))
+            pending_hasher.update(line + b"\n")
+        elif is_commit:
+            ok = (isinstance(item.get("commit"), int) and item["commit"] == len(commits) + 1
+                  and item.get("records") == len(committed) + len(pending)
+                  and item.get("digest") == pending_hasher.hexdigest() and pending)
+            if not ok:
+                raise CheckpointError(
+                    f"checkpoint {path}: commit line {i + 2} does not match the records "
+                    f"before it; the checkpoint cannot be verified. Start a fresh run.")
+            committed.extend(rec for rec, _ in pending)
+            committed_lines.extend(ln for _, ln in pending)
+            committed_lines.append(line)
+            commits.append(item)
+            pending = []
+            hasher = pending_hasher.copy()
+        else:
+            bad_at = i
+            break
+    if bad_at is not None:
+        # Anything after a damaged line is unverifiable. It is harmless only if
+        # no commit follows: then the damage is in data that was never
+        # committed (a torn write), which is simply redone.
+        for later in body[bad_at + 1:]:
+            try:
+                item = json.loads(later)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if isinstance(item, dict) and "commit" in item:
+                raise CheckpointError(
+                    f"checkpoint {path}: line {bad_at + 2} is damaged but committed "
+                    f"data follows; the checkpoint cannot be verified. Start a fresh run.")
+    # Committed results are reused without going through a backend's parser
+    # again, so an invalid token (checkpoints written before the NUL guard)
+    # is refused here: never dropped, replaced or cut off before the record.
+    for rec in committed:
+        slot = nul_slot(rec["tokens"])
+        if slot is not None:
+            raise CheckpointError(
+                f"checkpoint {path}: committed record {rec['n']} (sentence_idx "
+                f"{rec['sid']}) slot {slot} holds a NUL character (U+0000). It is "
+                f"not valid output, so this checkpoint cannot be reused; nothing "
+                f"is removed or replaced automatically. Start a fresh run.")
+    ignored = len(pending) + (len(body) - bad_at if bad_at is not None else 0) + (1 if tail else 0)
+    return CommittedPrefix(path=path, header=header, records=committed, commits=commits,
+                           lines=committed_lines, hasher=hasher, ignored_tail_lines=ignored,
+                           transitions=transitions)
+
+
+class CheckpointWriter:
+    """
+    Append-only writer for a new checkpoint file, holding an exclusive lock.
+
+    The file is created exclusively: an existing path (another attempt's
+    checkpoint) is never reopened or truncated.
+    """
+
+    def __init__(self, path: str, binding: dict, *, prefix: Optional[CommittedPrefix] = None,
+                 trace_ref: Optional[dict] = None):
+        self.path = path
+        self._output = (binding or {}).get("output") or path   # named in validity errors
+        self.session = uuid.uuid4().hex
+        self.trace_ref = trace_ref
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_APPEND, 0o600)
+        except FileExistsError:
+            raise CheckpointError(
+                f"checkpoint {path} already exists; each attempt writes a new checkpoint") from None
+        self._f = os.fdopen(fd, "ab")
+        try:
+            fcntl.flock(self._f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:                              # pragma: no cover
+            self._f.close()
+            raise CheckpointError(f"checkpoint {path} is locked by another process") from None
+        header = {
+            "format": CHECKPOINT_FORMAT, "created_utc": _now(), "session": self.session,
+            "binding": _jsonable(binding),
+            "resumed_from": None if prefix is None else {
+                "checkpoint": prefix.path, "session": prefix.header.get("session"),
+                "records": len(prefix.records), "commits": len(prefix.commits),
+                "sessions": prefix.sessions(),
+            },
+            # Which versions the inherited records were produced under: every
+            # transition so far, with the records committed before it.
+            "version_transitions": [] if prefix is None else (
+                list(prefix.header.get("version_transitions") or [])
+                + [dict(t, records_before=len(prefix.records), source=prefix.path)
+                   for t in prefix.transitions]),
+        }
+        self._write([json.dumps(header, ensure_ascii=False).encode("utf-8")])
+        self.version_transitions = header["version_transitions"]
+        self.records = 0
+        self.commits = 0
+        self._hasher = hashlib.sha256()
+        if prefix is not None:
+            # Verified committed lines, copied verbatim once: the running digest
+            # and positions continue exactly where the source left off.
+            self._write(prefix.lines)
+            self.records = len(prefix.records)
+            self.commits = len(prefix.commits)
+            self._hasher = prefix.hasher.copy()
+
+    def _write(self, lines: list[bytes]) -> None:
+        self._f.write(b"".join(line + b"\n" for line in lines))
+        self._f.flush()
+        os.fsync(self._f.fileno())
+
+    def commit(self, rows: list[tuple[int, int, str, list]], trace_batch: Optional[str] = None) -> dict:
+        """
+        Persist one batch: its records first (fsynced), then its commit line.
+
+        *rows* are ``(position, sentence_idx, record_sha256, tokens)`` in input
+        order, continuing from the last committed position.
+        """
+        # Checked for the whole batch before any of it is written: an invalid
+        # token is never committed (and the caller then publishes nothing).
+        for _, sid, _, tokens in rows:
+            check_output_tokens(tokens, path=self._output, sentence_idx=sid)
+        lines = []
+        for n, sid, digest, tokens in rows:
+            if n != self.records + len(lines):
+                raise CheckpointError(f"checkpoint {self.path}: position {n} out of order")
+            lines.append(json.dumps({"n": n, "sid": sid, "record_sha256": digest,
+                                     "tokens": list(tokens)}, ensure_ascii=False).encode("utf-8"))
+        if not lines:
+            return {}
+        self._write(lines)
+        for line in lines:
+            self._hasher.update(line + b"\n")
+        self.records += len(lines)
+        self.commits += 1
+        marker = {"commit": self.commits, "records": self.records,
+                  "digest": self._hasher.hexdigest(), "session": self.session,
+                  "checkpoint": self.path, "time_utc": _now(),
+                  "trace": (dict(self.trace_ref, batch_id=trace_batch)
+                            if self.trace_ref is not None else None)}
+        self._write([json.dumps(marker, ensure_ascii=False).encode("utf-8")])
+        return marker
+
+    def close(self) -> None:
+        if not self._f.closed:
+            self._f.close()

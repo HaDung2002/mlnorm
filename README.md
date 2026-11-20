@@ -1,0 +1,149 @@
+# MLNorm — Multilingual Lexical Normalization Toolkit
+
+MLNorm turns raw user-generated text into normalized text — for example `u r late` → `you are late`. It supplies the tokenization front-end and the reconstruction back-end around a **pluggable normalization backend**: UFAL ByT5 models, a dictionary-lookup baseline (MFR), LLMs, or a cascade of these, behind one Python API and one CLI. Because tokenization and evaluation stay the same, backends can be compared on equal terms. Pre-tokenized data (one normalization per input token) is supported as well. Language profiles exist for 17 language varieties; their verification status is listed under [Language profiles](#language-profiles).
+
+MLNorm 0.1 is in development. Install it from a checkout of this repository.
+
+## Language profiles
+
+A profile sets the tokenizer and casing for a language and names the UFAL checkpoint used by default. A profile existing does not mean the language is verified end to end:
+
+- **Original checkpoints** (MultiLexNorm 2021, released by ÚFAL): the input/output convention of the default API and CLI is still being verified for 0.1, including separate evidence for the code-switched `iden` and `trde`.
+- **Pending verification** (`id`, `vi`, `ja`, `ko`, `th`): fine-tuned checkpoints whose support in 0.1 depends on verification and on their release terms. For `ja`, `ko` and `th`, the encoding convention has not been verified yet.
+
+| Code | Language | Tokenizer | Lowercase | UFAL checkpoint | Status |
+|------|----------|-----------|-----------|-----------------|--------|
+| en | English | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-en` | Original |
+| es | Spanish | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-es` | Original |
+| hr | Croatian | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-hr` | Original |
+| da | Danish | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-da` | Original |
+| de | German | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-de` | Original |
+| it | Italian | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-it` | Original |
+| nl | Dutch | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-nl` | Original |
+| sl | Slovenian | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-sl` | Original |
+| sr | Serbian | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-sr` | Original |
+| tr | Turkish | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-tr` | Original |
+| iden | Indonesian-English | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-iden` | Original |
+| trde | Turkish-German | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-trde` | Original |
+| id | Indonesian | whitespace_social | No | [`hadung1802/ufal-id`](https://huggingface.co/hadung1802/ufal-id) | Pending verification |
+| vi | Vietnamese | whitespace_social | No | [`hadung1802/ufal-vi`](https://huggingface.co/hadung1802/ufal-vi) | Pending verification |
+| ja | Japanese | ja_sudachi | No | [`hadung1802/ufal-ja`](https://huggingface.co/hadung1802/ufal-ja) | Pending verification |
+| ko | Korean | ko_eojeol | No | [`hadung1802/ufal-ko`](https://huggingface.co/hadung1802/ufal-ko) | Pending verification |
+| th | Thai | thai_newmm | No | [`hadung1802/ufal-th`](https://huggingface.co/hadung1802/ufal-th) | Pending verification |
+
+The MFR and LLM backends use the same profiles for tokenization but not these checkpoints. Raw Japanese and Thai text needs a segmenter (`japanese` or `japanese-sudachi`, `thai` extras); pre-tokenized input does not.
+
+## Installation
+
+From a checkout of this repository (Python ≥ 3.9):
+
+```bash
+python -m pip install .              # core: MFR and Cascade backends
+python -m pip install '.[ufal]'      # add extras as needed, e.g. the UFAL backend
+```
+
+The core package depends only on `huggingface_hub` and runs the MFR and Cascade backends with an explicit `lang=`. The default `Normalizer()` uses the UFAL backend, which needs the `ufal` extra. Optional extras:
+
+| Extra | Adds |
+|-------|------|
+| `ufal` | UFAL ByT5 backend (PyTorch, Transformers) |
+| `llm` | LLM backend for OpenAI-compatible APIs |
+| `llm-huggingface` | LLM backend running Hugging Face models in-process |
+| `auto` | Language detection for `lang="auto"` (langdetect) |
+| `yaml` | YAML configuration files (`--backend-config`) |
+| `eval` | sacrebleu chrF in evaluation |
+| `thai`, `japanese`, `japanese-sudachi` | Segmenters for raw Thai and Japanese text |
+| `all` | `ufal`, `llm`, `auto`, `thai`, `japanese`, plus accelerate |
+| `dev` | pytest, pytest-cov, jsonschema, sacrebleu |
+
+`Normalizer.check_requirements()`, run automatically by `mlnorm normalize`, names any missing extra before work starts.
+
+## Quick start (offline)
+
+This example uses the MFR backend, which normalizes by dictionary lookup. It needs no network access, model or extra: build a small dictionary from MultiLexNorm-format data — one `raw<TAB>normalized` pair per line, a blank line between sentences — and normalize with it.
+
+```bash
+printf 'u\tyou\nr\tare\nlate\tlate\n\nwanna\twant to\ngo\tgo\n\n' > train.norm
+mlnorm dict-build --lang en --sources multilexnorm --train train.norm \
+    --observation-policy context_free_v1 --output dicts/en.normdict.json
+mlnorm dict-verify dicts --strict
+```
+
+### Python
+
+```python
+from mlnorm import Normalizer
+
+nz = Normalizer(lang="en", backend="mfr",
+                backend_config={"normdict_paths": {"en": "dicts/en.normdict.json"}})
+result = nz.normalize("u r late, wanna go?")
+print(result.text)                   # you are late, want to go?
+for tok in result.edits():           # only the tokens that changed
+    print(tok.raw, "->", tok.output, tok.op.value)
+# u -> you SUB
+# r -> are SUB
+# wanna -> want to SPLIT
+```
+
+### CLI
+
+```bash
+printf 'normdict_dir: dicts\n' > mfr.yaml
+printf 'u r late\nwanna go?\n' > posts.txt
+mlnorm normalize --lang en --backend mfr --backend-config mfr.yaml --input posts.txt
+# you are late
+# want to go?
+```
+
+`--backend-config` reads YAML, which needs PyYAML (the `yaml` extra; `huggingface_hub`, a core dependency, currently installs it too). `mlnorm --help` lists the other commands: `normalize-tokens` and `normalize-dataset` for pre-tokenized data and datasets, `evaluate` and `compare` for scoring, `dict-build`, `dict-verify` and `mfr-build` for dictionaries, and `download` and `resources` for managed resources.
+
+## Backends and resources
+
+- **MFR** (core). Most-frequent-replacement lookup in a normalization dictionary (`*.normdict.json`), set with `normdict_paths` or `normdict_dir`. An explicitly configured path always takes precedence over a downloaded resource. Build dictionaries with `mlnorm dict-build` and check them with `mlnorm dict-verify --strict`.
+- **UFAL** (`ufal` extra; the default backend). ByT5 checkpoints listed under [Language profiles](#language-profiles), with their verification status, at pinned revisions, downloaded from the Hugging Face Hub on first use and cached. To run offline, fetch them first, e.g. `mlnorm download --backend ufal --lang en`.
+- **LLM** (`llm` extra). OpenAI-compatible chat APIs, including local servers. The API key comes from the provider's environment variable (e.g. `OPENAI_API_KEY`) or an `api_key_file`; never commit a key. The CLI takes LLM settings through `--backend-config` (also needs the `yaml` extra).
+- **Cascade** (core). Runs backends in order, e.g. a confident MFR lookup first and another backend for the rest.
+
+Network access for resources follows `MLNORM_NETWORK_POLICY`: `auto` (default) downloads on demand, `explicit` allows only explicit downloads such as `mlnorm download`, and `offline` never uses the network. `MLNORM_RESOURCES_DIR` sets where resources are stored (default: the Hugging Face cache); `mlnorm resources list` shows what is installed.
+
+## Rebuilding the released dictionaries (maintainers)
+
+Two scripts in a source checkout prepare the `normdict` resource. They are not installed with the package, and every location is chosen by the caller; relative paths are resolved from the directory the command runs in.
+
+```bash
+# 1. Hunspell word lists into a directory you choose. Each set gets SOURCE.json
+#    with the upstream repository and commit. Exit status 1 if any set failed.
+bash scripts/download_hunspell.sh --dest work/hunspell        # add --include-ja for ja
+
+# 2. Rebuild into a staging directory (MultiLexNorm++ train+dev, context_free_v1).
+python scripts/rebuild_normdicts.py \
+    --data-dir work/multilexnorm++ \
+    --wortschatz-dir work/wortschatz --hunspell-dir work/hunspell \
+    --allow-missing-vocab iden,trde \
+    --output build/normdict --report build/normdict-report.json \
+    --compare-to CURRENT_NORMDICTS          # optional: deltas against the artifacts in use
+
+# 3. Verify the staged artifacts before publishing them.
+mlnorm dict-verify build/normdict --strict
+```
+
+- `rebuild_normdicts.py` uses the `train,dev` splits and the `context_free_v1` observation policy by default; `--observation-policy independent` and `--include-test` must be chosen explicitly and are recorded in the provenance.
+- Each language needs at least one valid word from a given Wortschatz or Hunspell source; a file that holds no valid word does not count. `--allow-missing-vocab` names the languages of the build that legitimately have none (`iden` and `trde` in MultiLexNorm++); any other language without vocabulary fails, and a source that was given but cannot be read fails in every case.
+- `--dry-run` builds and reports without writing an artifact (a `--report` is still written).
+- `download_hunspell.sh` copies the upstream license and readme files it finds next to each pair, but does not review them: check each set's terms before redistributing it. The Japanese set has no declared license.
+
+## Running Tests
+
+```bash
+cd mlnorm
+python -m pip install -e '.[dev,auto,ufal,llm,yaml]'
+MLNORM_NETWORK_POLICY=offline HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 pytest tests/
+```
+
+The suite runs offline and needs no corpus, checkpoint or installed resource. A test that needs an optional extra is skipped with the extra to install named in the reason; with fewer extras installed, the rest of the suite still runs. Treat such skips as missing evidence, not as passes.
+
+A few UFAL tests compare against the real pinned ByT5 tokenizers. Without them in the local Hugging Face cache, these tests are skipped ("tokenizer not available offline"); to run them, fetch the pinned tokenizers into the cache in a separate, explicit step.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

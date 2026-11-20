@@ -1,0 +1,96 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mlnorm"
+version = "0.1.0"
+description = "Multilingual Lexical Normalization Toolkit — end-to-end raw-string to normalized-string pipeline for 17 language varieties"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [
+    {name = "Ha Dung Nguyen", email = "dungngh@uit.edu.vn"},
+    {name = "Anh Thi-Hoang Nguyen", email = "anhnth@uit.edu.vn"},
+    {name = "Van Kiet Nguyen", email = "kietnv@uit.edu.vn"}
+]
+keywords = ["nlp", "normalization", "multilingual", "social-media", "text-processing"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Topic :: Text Processing :: Linguistic",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+
+dependencies = [
+    "huggingface_hub>=0.14",
+]
+
+[project.optional-dependencies]
+ufal = [
+    "torch>=1.13",
+    "transformers>=4.20",
+    "huggingface_hub>=0.14",
+    "safetensors>=0.3",
+]
+llm = [
+    "openai>=1.0",
+]
+llm-huggingface = [
+    "transformers>=4.20",
+    "torch>=1.13",
+    "accelerate>=0.20",
+]
+eval = [
+    "sacrebleu>=2.0",
+]
+auto = ["langdetect>=1.0.9"]
+yaml = ["pyyaml>=5.4"]
+thai = ["pythainlp>=3.0"]
+japanese = ["fugashi>=1.1", "unidic-lite>=1.0"]
+japanese-sudachi = ["sudachipy>=0.6", "sudachidict-core>=20220729"]
+all = [
+    "mlnorm[ufal,llm,auto,thai,japanese]",
+    "accelerate>=0.20",
+]
+dev = [
+    "pytest>=7.0",
+    "pytest-cov>=4.0",
+    "jsonschema>=4.0",
+    "sacrebleu>=2.0",
+]
+
+[project.scripts]
+mlnorm = "mlnorm.cli:main"
+
+[project.urls]
+Repository = "https://github.com/HaDung2002/mlnorm"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mlnorm = [
+    "configs/*.yaml",
+]
+
+[tool.setuptools.exclude-package-data]
+mlnorm = [
+    ".secrets.env",
+    "*.env",
+]
+
+[tool.pytest.ini_options]
+markers = [
+    "ufal_checkpoint: needs the pinned UFAL checkpoint in the local cache; opt in with RUN_UFAL_CHECKPOINT_TESTS=1",
+]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+pythonpath = ["src"]

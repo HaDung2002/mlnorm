@@ -1,0 +1,69 @@
+# Secret files — never commit API keys
+**/.secrets.env
+*.env
+!.gitignore
+configs/*key*.yaml
+configs/*secret*.yaml
+/configs/openai_llm.yaml
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Internal research code, configs and tests (G1/T13). Not part of the public
+# repository; kept by a recovery backup outside Git.
+/research/
+
+# Virtual environments
+.venv/
+.venv-*/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+*.egg
+.coverage
+htmlcov/
+
+# Runtime outputs and caches
+outputs/
+samples/
+llm_cache/
+test_res/
+scratchpad/
+artifacts/
+/data/
+/resources/
+logs/
+*.log
+
+# Database files
+*.sqlite
+*.db
+*.sqlite3
+
+# Model weights
+*.pt
+*.pth
+*.bin
+*.safetensors
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Draft files
+draft.txt
+toolkit_review.md

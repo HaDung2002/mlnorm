@@ -1,0 +1,565 @@
+"""
+Result checkpoints and resume in ``normalize_tokens_file`` (LLM token mode).
+
+A fake provider answers in-process and records which sentences it was asked
+about; no network, no credentials. Batches are two records, so a seven-record
+file commits after records 2, 4 and 6.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+from pathlib import Path
+
+import pytest
+
+from mlnorm.backends.llm.providers import CompletionStatus, LlmProvider, LlmResponse
+from mlnorm.checkpoint import CheckpointError, CheckpointWriter, read_checkpoint
+from mlnorm.normalizer import Normalizer
+from mlnorm.runners import FileReport, normalize_tokens_file
+
+_ENDPOINT = "http://localhost:9999/v1"
+LEX = {"u": "you", "r": "are"}
+SIDS = [17 + 3 * i + (5 if i > 3 else 0) for i in range(7)]      # non-contiguous
+
+
+class Fake(LlmProvider):
+    """Answers from LEX; for sids in *fail* it answers with a wrong sid."""
+
+    def __init__(self, fail=()):
+        self.fail = set(fail)
+        self.sids: list[int] = []
+
+    def complete(self, system, user, **kwargs):
+        request = json.loads(user)
+        items = []
+        for s in request["sentences"]:
+            self.sids.append(s["sid"])
+            for t in s["targets"]:
+                items.append({"sid": s["sid"] + (1000 if s["sid"] in self.fail else 0),
+                              "id": t["id"], "src": t["src"], "out": LEX.get(t["src"], t["src"])})
+        return LlmResponse(text=json.dumps({"items": items}, ensure_ascii=False),
+                           completion=CompletionStatus.COMPLETE, finish_reason="stop")
+
+
+def nz_with(fake, **cfg):
+    nz = Normalizer(lang="en", backend="llm", backend_config={
+        "endpoint": _ENDPOINT, "context_window_tokens": 32768, "max_output_tokens": 8192,
+        "cache": "none", "on_reject": "copy", "batch_sentences": 1, **cfg})
+    nz._ensure_backend()._provider = fake
+    return nz
+
+
+@pytest.fixture
+def files(tmp_path):
+    src = tmp_path / "in.jsonl"
+    src.write_text("".join(
+        json.dumps({"sentence_idx": sid, "tokens": ["u", "r", f"w{i}", "."],
+                    "meta": {"nhãn": i}}, ensure_ascii=False) + "\n"
+        for i, sid in enumerate(SIDS)), encoding="utf-8")
+    return dict(tmp=tmp_path, src=src, out=tmp_path / "out.jsonl")
+
+
+def run(files, provider, checkpoint=None, resume=None, *, nz=None, report=None, **kw):
+    options = dict(require_ids=True, batch_sentences=2, protect_tokens=True)
+    options.update(kw)
+    return normalize_tokens_file(
+        nz or nz_with(provider), str(files["src"]), str(files["out"]),
+        checkpoint=None if checkpoint is None else str(files["tmp"] / checkpoint),
+        resume_checkpoint=None if resume is None else str(files["tmp"] / resume),
+        report=report, **options)
+
+
+def expected_rows():
+    return [{"sentence_idx": sid, "tokens": ["you", "are", f"w{i}", "."], "meta": {"nhãn": i}}
+            for i, sid in enumerate(SIDS)]
+
+
+def failed_attempt(files, fail_index=5, name="c1.jsonl"):
+    fake = Fake(fail={SIDS[fail_index]})
+    with pytest.raises(Exception):
+        run(files, fake, name)
+    assert not files["out"].exists()
+    return fake
+
+
+def test_fresh_run_without_checkpoint_is_unchanged(files):
+    fake = Fake()
+    assert run(files, fake) == 7
+    assert [json.loads(l) for l in files["out"].read_text().splitlines()] == expected_rows()
+    assert not list(files["tmp"].glob("c*.jsonl"))
+
+
+def test_resume_restores_committed_batches_without_inference(files):
+    failed_attempt(files)                                  # records 0-3 committed
+    assert len(read_checkpoint(str(files["tmp"] / "c1.jsonl"), {}, partial=True).records) == 4
+    fake, rep = Fake(), FileReport(str(files["src"]), str(files["out"]))
+    assert run(files, fake, "c2.jsonl", "c1.jsonl", report=rep) == 7
+    assert fake.sids == SIDS[4:]                           # the failed record is retried, once
+    rows = [json.loads(l) for l in files["out"].read_text().splitlines()]
+    assert rows == expected_rows()                         # order, ids, metadata, slots
+    assert rep.restored_records == 4
+    assert rep.requests == {"provider": 3, "cache": 0, "no_response": 0}
+    assert rep.checkpoint["committed_records"] == 7 and rep.checkpoint["resumed_from"].endswith("c1.jsonl")
+    # Same bytes as an uninterrupted run.
+    resumed = files["out"].read_bytes()
+    files["out"].unlink()
+    run(files, Fake())
+    assert files["out"].read_bytes() == resumed
+
+
+def test_uncommitted_valid_responses_come_back_from_the_cache(files):
+    cache = str(files["tmp"] / "cache.sqlite")
+    fake = Fake(fail={SIDS[5]})
+    with pytest.raises(Exception):
+        run(files, fake, "c1.jsonl", nz=nz_with(fake, cache="sqlite", cache_path=cache))
+    fake, rep = Fake(), FileReport(str(files["src"]), str(files["out"]))
+    run(files, fake, "c2.jsonl", "c1.jsonl", nz=nz_with(fake, cache="sqlite", cache_path=cache), report=rep)
+    # Record 4 (same batch as the failure) was valid and cached, never committed.
+    assert fake.sids == SIDS[5:]
+    assert rep.requests == {"provider": 2, "cache": 1, "no_response": 0}
+
+
+def test_checkpoint_is_appended_per_batch_not_rewritten(files, monkeypatch):
+    writes = []
+    original = CheckpointWriter._write
+    monkeypatch.setattr(CheckpointWriter, "_write",
+                        lambda self, lines: (writes.append(len(lines)), original(self, lines))[1])
+    failed_attempt(files)
+    writes.clear()
+    run(files, Fake(), "c2.jsonl", "c1.jsonl")
+    # header, copied prefix once (4 records + 2 commits), then batches of
+    # records followed by their own commit line.
+    assert writes == [1, 6, 2, 1, 1, 1]
+
+
+def test_second_failure_keeps_a_usable_checkpoint(files):
+    failed_attempt(files, fail_index=5)
+    first = (files["tmp"] / "c1.jsonl").read_bytes()
+    fake = Fake(fail={SIDS[6]})
+    with pytest.raises(Exception):
+        run(files, fake, "c2.jsonl", "c1.jsonl")
+    assert fake.sids[:2] == SIDS[4:6] and not files["out"].exists()
+    assert (files["tmp"] / "c1.jsonl").read_bytes() == first        # source never modified
+    fake = Fake()
+    run(files, fake, "c3.jsonl", "c2.jsonl")
+    assert fake.sids == [SIDS[6]]
+    assert [json.loads(l) for l in files["out"].read_text().splitlines()] == expected_rows()
+
+
+def test_failed_resume_leaves_existing_output_untouched(files):
+    failed_attempt(files)
+    files["out"].write_text("previous output\n")
+    with pytest.raises(Exception):
+        run(files, Fake(fail={SIDS[6]}), "c2.jsonl", "c1.jsonl")
+    assert files["out"].read_text() == "previous output\n"
+    assert not list(files["tmp"].glob(".out.jsonl.*.tmp"))
+
+
+def _lines(path):
+    return path.read_bytes().split(b"\n")[:-1]
+
+
+def _write_lines(path, lines, final_newline=True):
+    path.write_bytes(b"\n".join(lines) + (b"\n" if final_newline else b""))
+
+
+@pytest.mark.parametrize("damage", ["torn-record", "torn-commit", "garbage-tail", "no-final-newline"])
+def test_uncommitted_or_torn_tail_is_ignored_and_redone(files, damage):
+    run(files, Fake(), "c1.jsonl")                 # complete: 4 commits, 7 records
+    files["out"].unlink()
+    path = files["tmp"] / "c1.jsonl"
+    lines = _lines(path)                           # header, then r r c r r c r r c r c
+    if damage == "torn-record":                    # crash while writing the last batch
+        _write_lines(path, lines[:-2] + [lines[-2][:15]], final_newline=False)
+    elif damage == "torn-commit":
+        _write_lines(path, lines[:-1] + [lines[-1][:20]], final_newline=False)
+    elif damage == "garbage-tail":
+        _write_lines(path, lines[:-2] + [b"\x00\x00{not json"])
+    else:
+        _write_lines(path, lines, final_newline=False)
+    fake = Fake()
+    run(files, fake, "c2.jsonl", "c1.jsonl")
+    assert fake.sids == [SIDS[6]]                  # only the uncommitted last batch
+    assert [json.loads(l) for l in files["out"].read_text().splitlines()] == expected_rows()
+
+
+@pytest.mark.parametrize("damage", ["flip-token", "duplicate-record", "drop-commit", "damaged-middle",
+                                    "reordered", "bad-digest"])
+def test_damaged_committed_data_fails_before_any_inference(files, damage):
+    run(files, Fake(), "c1.jsonl")
+    files["out"].write_text("keep me\n")
+    path = files["tmp"] / "c1.jsonl"
+    lines = _lines(path)
+    if damage == "flip-token":
+        lines[1] = lines[1].replace(b'"you"', b'"yoU"')
+    elif damage == "duplicate-record":
+        lines.insert(2, lines[1])
+    elif damage == "drop-commit":
+        del lines[3]
+    elif damage == "damaged-middle":
+        lines[4] = lines[4][:10]
+    elif damage == "reordered":
+        lines[1], lines[2] = lines[2], lines[1]
+    else:
+        commit = json.loads(lines[3])
+        commit["digest"] = "0" * 64
+        lines[3] = json.dumps(commit).encode()
+    _write_lines(path, lines)
+    fake = Fake()
+    with pytest.raises(CheckpointError, match="cannot be verified|does not match"):
+        run(files, fake, "c2.jsonl", "c1.jsonl")
+    assert fake.sids == [] and files["out"].read_text() == "keep me\n"
+
+
+@pytest.mark.parametrize("change", ["input-text", "input-record-added", "strip_punct", "batch_sentences",
+                                    "model", "allow_deletion", "output", "require_ids", "prompt"])
+def test_incompatible_resume_is_refused_before_inference(files, change, monkeypatch):
+    failed_attempt(files)
+    fake = Fake()
+    kw, nz = {}, None
+    if change == "input-text":
+        files["src"].write_text(files["src"].read_text().replace("w6", "w7"))
+    elif change == "input-record-added":
+        with files["src"].open("a") as f:
+            f.write(json.dumps({"sentence_idx": 999, "tokens": ["u"]}) + "\n")
+    elif change in ("strip_punct", "require_ids"):
+        kw[change] = change == "strip_punct"
+    elif change == "batch_sentences":
+        kw["batch_sentences"] = 3
+    elif change in ("model", "allow_deletion"):
+        nz = nz_with(fake, **({"model": "other-model"} if change == "model" else {"allow_deletion": True}))
+    elif change == "output":
+        files["out"] = files["tmp"] / "elsewhere.jsonl"
+    else:
+        import mlnorm.backends.llm.prompts as prompts
+        monkeypatch.setattr(prompts, "TOKEN_PROMPT_VERSION", "token-slots-prompt/99")
+    with pytest.raises(CheckpointError, match="incompatible"):
+        run(files, fake, "c2.jsonl", "c1.jsonl", nz=nz, **kw)
+    assert fake.sids == [] and not (files["tmp"] / "c2.jsonl").exists()
+
+
+def test_operational_settings_may_change(files):
+    failed_attempt(files)
+    fake = Fake()
+    run(files, fake, "c2.jsonl", "c1.jsonl",
+        nz=nz_with(fake, concurrency=2, timeout_s=30, max_retries=2, cache="sqlite",
+                   cache_path=str(files["tmp"] / "other.sqlite")))
+    assert fake.sids == SIDS[4:]
+
+
+def test_checkpoint_paths_are_never_reused_or_shared(files):
+    failed_attempt(files)
+    with pytest.raises(CheckpointError, match="already exists"):
+        run(files, Fake(), "c1.jsonl")
+    path = files["tmp"] / "c1.jsonl"
+    with path.open("rb") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)      # a writer still holds it
+        fake = Fake()
+        with pytest.raises(CheckpointError, match="another process"):
+            run(files, fake, "c2.jsonl", "c1.jsonl")
+    assert fake.sids == []
+
+
+def test_trace_marks_restoration_without_fabricating_model_events(files, tmp_path):
+    from mlnorm.llm_trace import TraceWriter, load_trace
+    first = TraceWriter(str(tmp_path / "t1"))
+    with pytest.raises(Exception):
+        normalize_tokens_file(nz_with(Fake(fail={SIDS[5]}), provider="openai"), str(files["src"]),
+                              str(files["out"]), require_ids=True, batch_sentences=2,
+                              checkpoint=str(tmp_path / "c1.jsonl"), trace=first)
+    first.finish("failed")
+    second = TraceWriter(str(tmp_path / "t2"))
+    normalize_tokens_file(nz_with(Fake(), provider="openai"), str(files["src"]), str(files["out"]),
+                          require_ids=True, batch_sentences=2, checkpoint=str(tmp_path / "c2.jsonl"),
+                          resume_checkpoint=str(tmp_path / "c1.jsonl"), trace=second)
+    second.finish("completed")
+    _, events = load_trace(str(tmp_path / "t2"))
+    [restored] = [e for e in events if e["kind"] == "checkpoint"]
+    assert restored["restored_records"] == 4 and restored["restored_sid_range"] == [SIDS[0], SIDS[3]]
+    [source] = restored["source_sessions"]
+    assert source["records"] == 4 and source["trace"][0]["dir"] == str(tmp_path / "t1")
+    asked = {s["sid"] for e in events if e["kind"] == "request" for s in e["sentences"]}
+    assert asked == set(SIDS[4:])
+    written = [e["sid"] for e in events if e["kind"] == "written"]
+    assert written == SIDS[4:]                    # restored records are not "written" events
+    assert [e["records"] for e in events if e["kind"] == "checkpoint_commit"] == [6, 7]
+    assert [e["status"] for e in events if e["kind"] == "publication"] == ["published"]
+
+
+def test_cli_requires_single_file_and_new_checkpoint(files, tmp_path, capsys):
+    from mlnorm.cli import main
+    base = ["normalize-tokens", "--backend", "llm", "--input", str(files["src"]),
+            "--output", str(files["out"])]
+    for extra in (["--resume-checkpoint", str(tmp_path / "c.jsonl")],
+                  ["--checkpoint", str(files["src"])]):
+        with pytest.raises(SystemExit) as exc:
+            main(base + extra)
+        assert exc.value.code == 2
+    assert not files["out"].exists()
+
+
+# ---------------------------------------------------------------------------
+# The one allowed version transition: checkpoints written before
+# token-slots-src-recovery/1 have no "src_recovery" in their identity.
+# ---------------------------------------------------------------------------
+
+def _old_identity(monkeypatch, value=None):
+    import mlnorm.checkpoint as ckpt
+    real = ckpt.backend_identity
+
+    def identity(nz, snapshot=None):
+        ident = real(nz, snapshot)
+        if value is None:
+            del ident["versions"]["src_recovery"]
+        else:
+            ident["versions"]["src_recovery"] = value
+        return ident
+    monkeypatch.setattr(ckpt, "backend_identity", identity)
+    return real
+
+
+def test_old_checkpoint_resumes_under_the_recorded_src_recovery_transition(files, monkeypatch):
+    import mlnorm.checkpoint as ckpt
+    real = _old_identity(monkeypatch)
+    failed_attempt(files)                                         # old-format c1: 4 records
+    monkeypatch.setattr(ckpt, "backend_identity", real)
+    old = (files["tmp"] / "c1.jsonl").read_bytes()
+    assert "src_recovery" not in json.loads(old.split(b"\n")[0])["binding"]["identity"]["versions"]
+    fake = Fake(fail={SIDS[6]})
+    rep = FileReport(str(files["src"]), str(files["out"]))
+    with pytest.raises(Exception):
+        run(files, fake, "c2.jsonl", "c1.jsonl", report=rep)          # fails again at record 6
+    assert fake.sids[:2] == SIDS[4:6]                                 # committed prefix not asked
+    [transition] = rep.checkpoint["version_transitions"]
+    assert transition == {"field": "src_recovery", "from": None, "to": "token-slots-src-recovery/1",
+                          "records_before": 4, "source": str(files["tmp"] / "c1.jsonl")}
+    assert (files["tmp"] / "c1.jsonl").read_bytes() == old                # the old checkpoint is untouched
+    header = json.loads((files["tmp"] / "c2.jsonl").read_bytes().split(b"\n")[0])
+    assert header["binding"]["identity"]["versions"]["src_recovery"] == "token-slots-src-recovery/1"
+    fake, rep = Fake(), FileReport(str(files["src"]), str(files["out"]))
+    run(files, fake, "c3.jsonl", "c2.jsonl", report=rep)            # exact match now; history kept
+    assert fake.sids == [SIDS[6]]
+    assert rep.checkpoint["version_transitions"] == [transition]
+    assert [json.loads(l) for l in files["out"].read_text().splitlines()] == expected_rows()
+
+
+@pytest.mark.parametrize("change", ["other-src-recovery", "prompt", "model"])
+def test_the_transition_relaxes_nothing_else(files, monkeypatch, change):
+    import mlnorm.checkpoint as ckpt
+    real = _old_identity(monkeypatch, "token-slots-src-recovery/0" if change == "other-src-recovery" else None)
+    failed_attempt(files)
+    monkeypatch.setattr(ckpt, "backend_identity", real)
+    fake, nz = Fake(), None
+    if change == "prompt":
+        import mlnorm.backends.llm.prompts as prompts
+        monkeypatch.setattr(prompts, "TOKEN_PROMPT_VERSION", "token-slots-prompt/5")
+    elif change == "model":
+        nz = nz_with(fake, model="other-model")
+    with pytest.raises(CheckpointError, match="incompatible"):
+        run(files, fake, "c2.jsonl", "c1.jsonl", nz=nz)
+    assert fake.sids == []
+
+
+def _identity_without(monkeypatch, *fields, **values):
+    import mlnorm.checkpoint as ckpt
+    real = ckpt.backend_identity
+
+    def identity(nz, snapshot=None):
+        ident = real(nz, snapshot)
+        for f in fields:
+            del ident["versions"][f]
+        ident["versions"].update(values)
+        return ident
+    monkeypatch.setattr(ckpt, "backend_identity", identity)
+    return real
+
+
+def test_checkpoint_from_before_src_b64_recovery_resumes_with_the_transition(files, monkeypatch):
+    import mlnorm.checkpoint as ckpt
+    real = _identity_without(monkeypatch, "src_b64_recovery")      # src_recovery/1 present
+    failed_attempt(files)
+    monkeypatch.setattr(ckpt, "backend_identity", real)
+    fake, rep = Fake(), FileReport(str(files["src"]), str(files["out"]))
+    run(files, fake, "c2.jsonl", "c1.jsonl", report=rep)
+    assert fake.sids == SIDS[4:]
+    assert [(t["field"], t["from"], t["to"], t["records_before"]) for t in rep.checkpoint["version_transitions"]] \
+        == [("src_b64_recovery", None, "token-slots-src-b64-recovery/1", 4)]
+
+
+@pytest.mark.parametrize("values", [{"src_recovery": "token-slots-src-recovery/0"},
+                                    {"prompt": "token-slots-prompt/3"}])
+def test_src_b64_transition_relaxes_nothing_else(files, monkeypatch, values):
+    import mlnorm.checkpoint as ckpt
+    real = _identity_without(monkeypatch, "src_b64_recovery", **values)
+    failed_attempt(files)
+    monkeypatch.setattr(ckpt, "backend_identity", real)
+    fake = Fake()
+    with pytest.raises(CheckpointError, match="incompatible"):
+        run(files, fake, "c2.jsonl", "c1.jsonl")
+    assert fake.sids == []
+
+
+def test_checkpoint_from_before_the_recovery_schedule_resumes_with_the_transition(files, monkeypatch):
+    import mlnorm.checkpoint as ckpt
+    real = _identity_without(monkeypatch, "recovery_schedule")
+    failed_attempt(files)
+    monkeypatch.setattr(ckpt, "backend_identity", real)
+    fake, rep = Fake(), FileReport(str(files["src"]), str(files["out"]))
+    run(files, fake, "c2.jsonl", "c1.jsonl", report=rep)
+    assert fake.sids == SIDS[4:]
+    assert [(t["field"], t["from"], t["to"], t["records_before"]) for t in rep.checkpoint["version_transitions"]] \
+        == [("recovery_schedule", None, "token-slots-recovery-schedule/1", 4)]
+
+
+# ---------------------------------------------------------------------------
+# A NUL character (U+0000) is not valid output: it is never committed, and a
+# checkpoint that already holds one (written before this guard) is never
+# reused. A fake backend stands in for any backend, so no LLM parser runs.
+# ---------------------------------------------------------------------------
+
+from mlnorm.backend import Backend, BackendCapabilities, Candidate, TokenPrediction  # noqa: E402
+from mlnorm.output_validity import InvalidOutputTokenError, check_output_tokens, nul_slot  # noqa: E402
+
+NUL_SID = SIDS[3]                       # second batch (records 2-3), slot 2
+
+
+class StubBackend(Backend):
+    """Answers u -> you, r -> are; *special* maps a token to another answer."""
+
+    name = "stub"
+    capabilities = BackendCapabilities(
+        granularity="token", provides_scores=False, provides_candidates=False,
+        uses_sentence_context=False, requires_network=False, deterministic=True)
+
+    def __init__(self, special=None):
+        self.special = special or {}
+        self.seen: list[str] = []
+
+    def predict(self, sentences, lang, options, context=None):
+        out = []
+        for sentence in sentences:
+            self.seen.append(sentence[2].text)
+            out.append([TokenPrediction(i, [Candidate(self.special.get(t.text, LEX.get(t.text, t.text)),
+                                                      1.0, "stub")], "stub")
+                        for i, t in enumerate(sentence)])
+        return out
+
+
+def stub_nz(special=None):
+    nz = Normalizer(lang="en", backend="mfr")
+    nz._backend = StubBackend(special)
+    return nz
+
+
+def test_helper_tells_a_nul_from_the_text_backslash_u0000():
+    assert nul_slot(["a", "b\x00", "\x00"]) == 1
+    assert nul_slot(["", "a\\u0000b", "\\x00", "0", "\u0001\t"]) is None     # text, deletion, other controls
+    check_output_tokens(["", "a\\u0000b"], path="f", sentence_idx=1)
+    with pytest.raises(InvalidOutputTokenError, match=r"out\.jsonl: sentence_idx=42: slot 1 holds a NUL "
+                                                      r"character \(U\+0000\)"):
+        check_output_tokens(["ok", "x\x00"], path="out.jsonl", sentence_idx=42)
+
+
+@pytest.mark.parametrize("checkpointed", [False, True])
+def test_backend_output_with_a_nul_is_blocked_before_commit_and_publication(files, checkpointed):
+    files["out"].write_text("previous output\n")
+    nz = stub_nz({"w3": "w3\x00"})
+    with pytest.raises(InvalidOutputTokenError) as exc:
+        run(files, None, "c1.jsonl" if checkpointed else None, nz=nz)
+    message = str(exc.value)
+    assert message.startswith(f"{files['src']}: sentence_idx={NUL_SID}: slot 2 holds a NUL character (U+0000)")
+    assert files["out"].read_text() == "previous output\n"                  # nothing published
+    assert not list(files["tmp"].glob(".out.jsonl.*.tmp"))
+    if not checkpointed:
+        assert not (files["tmp"] / "c1.jsonl").exists()
+        return
+    # The whole batch holding the NUL is uncommitted (also its valid record);
+    # the first batch stays committed and no line of the file holds a NUL.
+    raw = (files["tmp"] / "c1.jsonl").read_bytes()
+    assert b"\\u0000" not in raw and b"\x00" not in raw
+    committed = read_checkpoint(str(files["tmp"] / "c1.jsonl"), {}, partial=True)
+    assert [r["sid"] for r in committed.records] == SIDS[:2] and committed.ignored_tail_lines == 0
+    # A valid checkpoint still resumes: the prefix is restored, the rest runs.
+    files["out"].unlink()
+    fixed = stub_nz()
+    rep = FileReport(str(files["src"]), str(files["out"]))
+    assert run(files, None, "c2.jsonl", "c1.jsonl", nz=fixed, report=rep) == 7
+    assert fixed._backend.seen == [f"w{i}" for i in range(2, 7)] and rep.restored_records == 2
+    assert [json.loads(l) for l in files["out"].read_text().splitlines()] == expected_rows()
+
+
+def test_checkpoint_writer_itself_never_commits_a_nul(tmp_path):
+    # The writer's own guard, for any caller that does not go through the runner.
+    path = tmp_path / "c.jsonl"
+    writer = CheckpointWriter(str(path), {"output": "/data/out.jsonl"})
+    writer.commit([(0, 5, "h0", ["a", ""])])
+    with pytest.raises(InvalidOutputTokenError, match=r"/data/out\.jsonl: sentence_idx=9: slot 1 holds a NUL"):
+        writer.commit([(1, 7, "h1", ["ok"]), (2, 9, "h2", ["ok", "b\x00"])])
+    writer.commit([(1, 7, "h1", ["a\\u0000"])])                              # the text, not a NUL
+    writer.close()
+    prefix = read_checkpoint(str(path), {}, partial=True)
+    assert [(r["n"], r["sid"]) for r in prefix.records] == [(0, 5), (1, 7)] and len(prefix.commits) == 2
+    assert b"\x00" not in path.read_bytes() and b'"b\\u0000"' not in path.read_bytes()
+
+
+def _old_checkpoint_with_nul(files, monkeypatch, special):
+    """A validly committed checkpoint as code before the guard wrote it; fails at record 5."""
+    import mlnorm.checkpoint as ckpt
+    import mlnorm.output_validity as validity
+    with monkeypatch.context() as old_code:
+        old_code.setattr(ckpt, "check_output_tokens", lambda *a, **k: None)
+        old_code.setattr(validity, "check_output_tokens", lambda *a, **k: None)   # the runner's guard
+        nz = stub_nz(special)
+        real = nz._backend.predict
+
+        def fails_late(sentences, lang, options, context=None):
+            if any(s[2].text == "w5" for s in sentences):
+                raise RuntimeError("stops after two committed batches")
+            return real(sentences, lang, options, context)
+        nz._backend.predict = fails_late
+        with pytest.raises(RuntimeError):
+            run(files, None, "c1.jsonl", nz=nz)
+    assert not files["out"].exists()
+    return files["tmp"] / "c1.jsonl"
+
+
+def test_checkpoint_with_a_committed_nul_is_refused_because_of_the_nul(files, monkeypatch):
+    import mlnorm.checkpoint as ckpt
+    path = _old_checkpoint_with_nul(files, monkeypatch, {"w3": "w3\x00"})
+    before = path.read_bytes()
+    assert b'"w3\\u0000"' in before
+    # Its commits and digests are valid: with the token check alone switched
+    # off it reads as four committed records.
+    with monkeypatch.context() as unchecked:
+        unchecked.setattr(ckpt, "nul_slot", lambda tokens: None)
+        prefix = read_checkpoint(str(path), {}, partial=True)
+        assert len(prefix.records) == 4 and len(prefix.commits) == 2 and prefix.ignored_tail_lines == 0
+    fixed = stub_nz()
+    with pytest.raises(CheckpointError) as exc:
+        run(files, None, "c2.jsonl", "c1.jsonl", nz=fixed)
+    message = str(exc.value)
+    assert f"committed record 3 (sentence_idx {NUL_SID}) slot 2 holds a NUL character (U+0000)" in message
+    assert "cannot be verified" not in message and "incompatible" not in message
+    assert fixed._backend.seen == []                                        # nothing inferred
+    assert not files["out"].exists() and not (files["tmp"] / "c2.jsonl").exists()
+    assert path.read_bytes() == before                                      # not repaired, not truncated
+
+
+def test_checkpoint_with_the_text_backslash_u0000_resumes_normally(files, monkeypatch):
+    literal = "w3\\u0000"                                # seven characters, no NUL
+    path = _old_checkpoint_with_nul(files, monkeypatch, {"w3": literal})
+    assert b'"w3\\\\u0000"' in path.read_bytes()
+    fixed = stub_nz({"w3": literal})
+    assert run(files, None, "c2.jsonl", "c1.jsonl", nz=fixed) == 7
+    assert fixed._backend.seen == ["w4", "w5", "w6"]
+    rows = [json.loads(l) for l in files["out"].read_text().splitlines()]
+    assert rows[3]["tokens"][2] == literal and "\x00" not in files["out"].read_text()
+
+
+def test_deletion_and_expansion_still_commit(files):
+    nz = stub_nz({"w1": "", "w2": "two words", "w4": "çá"})
+    assert run(files, None, "c1.jsonl", nz=nz) == 7
+    rows = [json.loads(l) for l in files["out"].read_text().splitlines()]
+    assert [r["tokens"][2] for r in rows[:5]] == ["w0", "", "two words", "w3", "çá"]
+    assert [r["sentence_idx"] for r in rows] == SIDS and all(len(r["tokens"]) == 4 for r in rows)

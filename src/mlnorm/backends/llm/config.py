@@ -1,0 +1,301 @@
+"""
+LLM backend configuration (SS14 of LLM_BACKEND_SPEC.md).
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Optional
+
+logger = logging.getLogger(__name__)
+
+
+# Valid enum values for config fields
+_VALID_MODES = frozenset({"string", "token"})
+_VALID_PROVIDERS = frozenset({"openai", "anthropic", "local", "huggingface"})
+_VALID_SCORING = frozenset({"logprobs", "none"})
+_VALID_ON_REJECT = frozenset({"copy", "mfr", "ufal"})
+_VALID_CACHE = frozenset({"sqlite", "none"})
+_VALID_TORCH_DTYPE = frozenset({"bfloat16", "float16", "float32", "auto", None})
+_VALID_STRUCTURED_OUTPUT = frozenset({"none", "json_schema"})
+# Providers whose API is known to accept response_format json_schema with
+# strict=true: OpenAI Chat Completions. "local" is an OpenAI-*compatible*
+# endpoint whose support varies by server, so it is not assumed.
+_JSON_SCHEMA_PROVIDERS = frozenset({"openai"})
+
+# Config fields that are defined but NOT YET IMPLEMENTED.
+# Setting any of these to a non-default value raises NotImplementedError
+# to prevent silent misconfiguration.
+_UNIMPLEMENTED_FIELDS: dict[str, object] = {
+    "shots": 0,
+    "prompt_pack": None,
+    "hints": "none",
+    "detector_model": None,
+    "self_consistency_k": 1,
+    "bridge": "monotonic",
+    "external_aligner": None,
+    "sem_floor": None,
+}
+
+
+@dataclass(frozen=True)
+class LlmConfig:
+    """
+    Configuration for the LLM backend (SS14 of LLM_BACKEND_SPEC.md).
+
+    Defaults favor the official string mode, reproducibility, and privacy
+    (``provider="local"``, ``on_reject="mfr"``).
+    """
+    # mode
+    mode: str = "string"                    # string (OFFICIAL) | token
+    # provider / model
+    provider: str = "local"                 # openai | anthropic | local | huggingface
+    model: str = "Qwen2.5-72B-Instruct"
+    endpoint: Optional[str] = "http://localhost:8000/v1"  # default for provider="local"
+    api_key: Optional[str] = None           # direct API key (or use api_key_file)
+    api_key_file: Optional[str] = None      # path to file containing the API key
+    # huggingface provider options
+    device: Optional[str] = None            # torch device for huggingface provider (auto-detected if None)
+    torch_dtype: Optional[str] = None       # "bfloat16" | "float16" | "float32" | "auto" (default: auto)
+    # prompting (NOT YET IMPLEMENTED — see _UNIMPLEMENTED_FIELDS)
+    shots: int = 0                      # disabled until few-shot prompting is implemented
+    prompt_pack: Optional[str] = None
+    hints: str = "none"
+    detector_model: Optional[str] = None
+    # generation
+    temperature: float = 0.0
+    seed: Optional[int] = 0
+    max_tokens: int = 256
+    # scoring
+    scoring: str = "logprobs"               # logprobs | none
+    self_consistency_k: int = 1             # NOT YET IMPLEMENTED
+    # alignment bridge (NOT YET IMPLEMENTED — see _UNIMPLEMENTED_FIELDS)
+    bridge: str = "monotonic"
+    external_aligner: Optional[str] = None
+    # guards (SS10)
+    # String mode: reject a rewrite that drops a protected token. Token mode:
+    # identifiers, emoji and numeric forms (judged on the RAW slot, see
+    # mlnorm.protection) are never generation targets — copied verbatim. Off,
+    # they become targets; empty/punctuation/symbol-only slots stay copied
+    # either way, and protect_tokens=True still protects identifiers.
+    enforce_passthrough: bool = True
+    sem_floor: Optional[float] = None       # NOT YET IMPLEMENTED (None = disabled)
+    max_edit_ratio: Optional[float] = 0.6
+    token_max_edit_ratio: Optional[float] = None  # per-token guard for token mode (None = disabled)
+    # Token mode only: may the model delete a slot? Off by default, and a
+    # response that asks for a deletion (JSON null) is then rejected. When on,
+    # a deleted slot's final output is "" — punctuation included.
+    allow_deletion: bool = False
+    # Token-mode request budget (see LLM_BACKEND_SPEC.md §7). The model's
+    # limits: prompt + output must fit context_window_tokens, and output is
+    # capped by max_output_tokens. No defaults — token mode refuses to run
+    # without them unless the provider reports them (huggingface reads the
+    # loaded model's config). Where both are known, the smaller wins.
+    context_window_tokens: Optional[int] = None
+    max_output_tokens: Optional[int] = None
+    # Tokens allowed for chat formatting (role markers, template preamble)
+    # when the prompt can only be bounded, not counted: remote providers.
+    prompt_overhead_tokens: int = 64
+    # Token mode only: constrain the reply with provider-side Structured
+    # Outputs. "none" (default): prompt + validator, as before. "json_schema":
+    # OpenAI response_format {type: json_schema, strict: true} describing the
+    # {"items": [...]} envelope, pinned to the request's target count —
+    # provider "openai" only; anything else is a configuration error, and a
+    # rejected schema fails the request (no silent retry without it). String
+    # mode never sends it. The validator runs on every reply either way.
+    structured_output: str = "none"
+    # With json_schema: pin the item count (minItems = maxItems = targets).
+    # Set false only deliberately, e.g. if the API rejects the count keywords;
+    # coverage is still enforced by the validator.
+    structured_output_exact_count: bool = True
+    max_len_ratio: Optional[float] = 2.0       # string mode only
+    # Abstention threshold. String mode: a guard on the sentence score.
+    # Token mode: the fallback for the Normalizer's abstain_below (a CLI
+    # --abstain-below / public-API value takes precedence), and only with real
+    # model scores — see LlmBackend.resolve_token_abstention().
+    abstain_below: Optional[float] = None
+    on_reject: str = "mfr"                  # copy | mfr | ufal (string mode only)
+    # robustness / cost
+    batch_sentences: int = 16
+    # Transport retry budget: the maximum number of provider calls for one
+    # request when the failure is transient (connection, timeout, HTTP 408/
+    # 409/429/5xx), first call included. Retry-After is honoured up to
+    # _MAX_RETRY_AFTER_S. The SDK clients mlnorm builds do not retry on their
+    # own, so this is the only retry layer. Never used for authentication,
+    # configuration, validation, trace or file errors.
+    max_retries: int = 4
+    # Token mode only — recovery from a response that arrived but was
+    # rejected (not confirmed complete, or not an exact answer to the targets):
+    # resend up to recovery_retries more times (src mismatches bind target
+    # identities in the recovery schema when json_schema is enabled), then, if it
+    # held several sentences/fragments and recovery_split is on, send each one
+    # alone (each with the same recovery_retries). A lone sentence that still
+    # fails is a failed run (strict) or fallback copies (lenient). A rejected
+    # response is never cached and never partly used.
+    recovery_retries: int = 1
+    recovery_split: bool = True
+    timeout_s: float = 60.0
+    cache: str = "sqlite"
+    cache_path: str = ".mlnorm_llm_cache.sqlite"
+    # concurrency — max parallel API calls for independent batches.
+    # 1 = sequential (default, safe for all providers).
+    # >1 = bounded thread pool (requires API provider, not recommended
+    # for huggingface local GPU). SQLite cache uses WAL mode when >1.
+    concurrency: int = 1
+
+
+def validate_config(cfg: LlmConfig) -> None:
+    """
+    Validate LlmConfig values at construction time.
+
+    Raises ValueError for invalid enum/range values and
+    NotImplementedError for unimplemented features set to
+    non-default values.
+    """
+    # Enum validation
+    if cfg.mode not in _VALID_MODES:
+        raise ValueError(
+            f"Invalid mode: {cfg.mode!r}. Must be one of {sorted(_VALID_MODES)}."
+        )
+    if cfg.provider not in _VALID_PROVIDERS:
+        raise ValueError(
+            f"Invalid provider: {cfg.provider!r}. "
+            f"Must be one of {sorted(_VALID_PROVIDERS)}."
+        )
+    if cfg.scoring not in _VALID_SCORING:
+        raise ValueError(
+            f"Invalid scoring: {cfg.scoring!r}. "
+            f"Must be one of {sorted(_VALID_SCORING)}. "
+            f"'self-consistency' is not yet implemented."
+        )
+    if cfg.on_reject not in _VALID_ON_REJECT:
+        raise ValueError(
+            f"Invalid on_reject: {cfg.on_reject!r}. "
+            f"Must be one of {sorted(_VALID_ON_REJECT)}."
+        )
+    if cfg.cache not in _VALID_CACHE:
+        raise ValueError(
+            f"Invalid cache: {cfg.cache!r}. "
+            f"Must be one of {sorted(_VALID_CACHE)}."
+        )
+    if cfg.torch_dtype not in _VALID_TORCH_DTYPE:
+        raise ValueError(
+            f"Invalid torch_dtype: {cfg.torch_dtype!r}. "
+            f"Must be one of {sorted(d for d in _VALID_TORCH_DTYPE if d)}."
+        )
+
+    # Range validation
+    if cfg.batch_sentences < 1:
+        raise ValueError(
+            f"batch_sentences must be >= 1, got {cfg.batch_sentences}."
+        )
+    if cfg.max_retries < 1:
+        raise ValueError(
+            f"max_retries must be >= 1, got {cfg.max_retries}."
+        )
+    if (not isinstance(cfg.recovery_retries, int) or isinstance(cfg.recovery_retries, bool)
+            or not 0 <= cfg.recovery_retries <= 5):
+        raise ValueError(
+            f"recovery_retries must be an integer in [0, 5], got {cfg.recovery_retries!r}."
+        )
+    if not isinstance(cfg.recovery_split, bool):
+        raise ValueError(
+            f"recovery_split must be true or false, got {cfg.recovery_split!r}."
+        )
+    if cfg.temperature < 0:
+        raise ValueError(
+            f"temperature must be >= 0, got {cfg.temperature}."
+        )
+    if cfg.max_tokens < 1:
+        raise ValueError(
+            f"max_tokens must be >= 1, got {cfg.max_tokens}."
+        )
+    if cfg.concurrency < 1:
+        raise ValueError(
+            f"concurrency must be >= 1, got {cfg.concurrency}."
+        )
+    if cfg.timeout_s <= 0:
+        raise ValueError(
+            f"timeout_s must be > 0, got {cfg.timeout_s}."
+        )
+    if cfg.max_edit_ratio is not None and not (0 <= cfg.max_edit_ratio <= 1):
+        raise ValueError(
+            f"max_edit_ratio must be in [0, 1], got {cfg.max_edit_ratio}."
+        )
+    if cfg.max_len_ratio is not None and cfg.max_len_ratio <= 0:
+        raise ValueError(
+            f"max_len_ratio must be > 0, got {cfg.max_len_ratio}."
+        )
+    if cfg.token_max_edit_ratio is not None and not (0 <= cfg.token_max_edit_ratio <= 1):
+        raise ValueError(
+            f"token_max_edit_ratio must be in [0, 1], got {cfg.token_max_edit_ratio}."
+        )
+    # A YAML "false"/"no" read as a string is truthy; a policy switch this
+    # consequential must be a real boolean.
+    if not isinstance(cfg.allow_deletion, bool):
+        raise ValueError(
+            f"allow_deletion must be true or false, got {cfg.allow_deletion!r}."
+        )
+    for name in ("context_window_tokens", "max_output_tokens"):
+        value = getattr(cfg, name)
+        if value is not None and (
+            not isinstance(value, int) or isinstance(value, bool) or value < 1
+        ):
+            raise ValueError(f"{name} must be a positive integer, got {value!r}.")
+    if (
+        cfg.context_window_tokens is not None
+        and cfg.max_output_tokens is not None
+        and cfg.max_output_tokens > cfg.context_window_tokens
+    ):
+        raise ValueError(
+            f"max_output_tokens ({cfg.max_output_tokens}) cannot exceed "
+            f"context_window_tokens ({cfg.context_window_tokens})."
+        )
+    if cfg.structured_output not in _VALID_STRUCTURED_OUTPUT:
+        raise ValueError(
+            f"Invalid structured_output: {cfg.structured_output!r}. "
+            f"Must be one of {sorted(_VALID_STRUCTURED_OUTPUT)}."
+        )
+    if cfg.structured_output == "json_schema" and cfg.provider not in _JSON_SCHEMA_PROVIDERS:
+        raise ValueError(
+            f"structured_output='json_schema' is implemented for provider(s) "
+            f"{sorted(_JSON_SCHEMA_PROVIDERS)} (OpenAI Chat Completions "
+            f"Structured Outputs) only, not {cfg.provider!r}. OpenAI-compatible "
+            f"servers are not assumed to support it; use structured_output: none."
+        )
+    if not isinstance(cfg.structured_output_exact_count, bool):
+        raise ValueError(
+            f"structured_output_exact_count must be true or false, got "
+            f"{cfg.structured_output_exact_count!r}."
+        )
+    if (
+        not isinstance(cfg.prompt_overhead_tokens, int)
+        or isinstance(cfg.prompt_overhead_tokens, bool)
+        or cfg.prompt_overhead_tokens < 0
+    ):
+        raise ValueError(
+            f"prompt_overhead_tokens must be a non-negative integer, got "
+            f"{cfg.prompt_overhead_tokens!r}."
+        )
+
+    # Provider-specific validation: local requires endpoint
+    if cfg.provider == "local" and not cfg.endpoint:
+        raise ValueError(
+            "provider='local' requires an endpoint (e.g. "
+            "'http://localhost:8000/v1'). Without an endpoint, requests "
+            "would be sent to the OpenAI API, violating the expectation "
+            "that 'local' keeps data on-premises. Use provider='openai' "
+            "if you intend to use the OpenAI API."
+        )
+
+    # Unimplemented features: reject non-default values
+    for field_name, default_value in _UNIMPLEMENTED_FIELDS.items():
+        actual = getattr(cfg, field_name)
+        if actual != default_value:
+            raise NotImplementedError(
+                f"Config field {field_name!r} is not yet implemented. "
+                f"Got {actual!r}, but only the default value "
+                f"{default_value!r} is currently supported. "
+                f"Setting it to a non-default value has no effect."
+            )

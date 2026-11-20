@@ -1,0 +1,49 @@
+# Fixture for tests/test_ufal_finetune_compatibility.py.
+#
+# The UFAL bulk declarations that test checks: the checkpoint, revision and
+# compatibility of id/vi (nl for the plan case), the legacy default, and the
+# generic parameters build_plan and build_normalizer consume.
+# Remove it once the package ships these compatibility declarations itself.
+default_compatibility:
+  whitespace: legacy
+  target_format: plain
+  sentinel_id_0_model: 383
+context_policy:
+  name: bounded_target_window_v1
+  max_encoded_length: 512
+  oversized_target_action: block
+execution:
+  enhance: false
+  dict_validation: false
+  strip_punct: false
+  bias: null
+  casing: null
+  strict_execution: true
+  require_ids: true
+  order: input
+  batch_sentences: 1
+  model_batch_size: 8
+  decoder_retry_max_length: 512
+  build_alignment: false
+shard:
+  max_records: 1000
+  max_slots: 20000
+models:
+  nl:
+    model: ufal/byt5-small-multilexnorm2021-nl
+    revision: c9a9d364dc95b1bff5856992c2b311ff1c93c455
+  id:
+    model: hadung1802/ufal-id
+    revision: f3442497060fd0c5b05bcb7d310e00302d4069bc
+    compatibility:
+      whitespace: spaced
+      target_format: plain
+      sentinel_id_0_model: 259
+  vi:
+    model: hadung1802/ufal-vi
+    revision: 8ad1cd5cdbf861780512dda06926c0e5f0a8b305
+    compatibility:
+      whitespace: spaced
+      target_format: plain
+      sentinel_id_0_model: 259
+blocked_models: {}

@@ -1,0 +1,376 @@
+"""Shared normalizer configuration schema and factory (issue #12).
+
+Eliminates argument-declaration and Normalizer-construction duplication
+across the ``normalize``, ``normalize-dataset``, and ``normalize-tokens``
+CLI commands.
+
+Three public APIs:
+
+    add_normalizer_arguments(parser, feature_set)
+        Register shared argparse arguments for a given feature set.
+
+    load_normalizer_config(args) -> NormalizerConfig
+        Convert an argparse.Namespace into a typed config dataclass.
+
+    build_normalizer(config) -> Normalizer
+        Construct a Normalizer from the config (handles YAML loading,
+        model_map, dict-validation injection, enhance auto-enable).
+"""
+
+from __future__ import annotations
+
+import math
+
+import argparse
+import enum
+import dataclasses
+import logging
+from typing import Optional
+
+logger = logging.getLogger(__name__)
+
+# Backends that support the dict_validation family of options.
+_DICT_VALIDATION_BACKENDS = frozenset({"ufal"})
+
+
+# ---------------------------------------------------------------------------
+# Feature sets
+# ---------------------------------------------------------------------------
+
+class FeatureSet(enum.Flag):
+    """Controls which normalizer arguments are exposed per CLI command."""
+
+    CORE = enum.auto()
+    MERGE_REPAIR = enum.auto()
+    DICT_VALIDATION = enum.auto()
+    ABSTENTION = enum.auto()
+
+    # Pre-defined sets for each command
+    NORMALIZE = CORE | MERGE_REPAIR | DICT_VALIDATION | ABSTENTION
+    NORMALIZE_DATASET = CORE | MERGE_REPAIR | DICT_VALIDATION | ABSTENTION
+    NORMALIZE_TOKENS = CORE | DICT_VALIDATION | ABSTENTION
+
+
+# ---------------------------------------------------------------------------
+# Config dataclass
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class NormalizerConfig:
+    """Typed normalizer configuration.
+
+    All fields default to ``None`` so that "unset" is distinguishable
+    from "user-specified", preventing CLI defaults from silently
+    overriding YAML config values.
+    """
+
+    lang: Optional[str] = None
+    bias: Optional[float] = None
+    casing: Optional[str] = None
+    batch_size: Optional[int] = None
+    device: Optional[str] = None
+    model_path: Optional[str] = None
+    merge_repair: Optional[bool] = None
+    enhance: Optional[bool] = None
+    backend: Optional[str] = None
+    backend_config_path: Optional[str] = None
+    # Dictionary validation
+    dict_validation: Optional[bool] = None
+    dict_path: Optional[str] = None
+    freq_path: Optional[str] = None
+    lambda_freq: Optional[float] = None
+    oov_penalty: Optional[float] = None
+    # Abstention
+    abstain_below: Optional[float] = None
+    abstain_margin: Optional[float] = None
+
+
+# ---------------------------------------------------------------------------
+# Argument registration
+# ---------------------------------------------------------------------------
+
+def add_normalizer_arguments(
+    parser: argparse.ArgumentParser,
+    feature_set: FeatureSet = FeatureSet.NORMALIZE,
+    *,
+    required_lang: bool = True,
+) -> None:
+    """Register normalizer arguments on *parser* according to *feature_set*.
+
+    All defaults are ``None`` so that ``load_normalizer_config`` can
+    distinguish "not provided" from "explicitly set".
+    """
+    # -- Core arguments (always present) --
+    parser.add_argument("--lang", type=str, required=required_lang,
+                        help="Language code (e.g. en, vi, auto)")
+    parser.add_argument("--bias", type=float, default=None,
+                        help="Conservativeness bias")
+    parser.add_argument("--casing", type=str,
+                        choices=["faithful", "restore"], default=None)
+    parser.add_argument("--batch-size", type=int, default=None,
+                        help="Batch size for model inference (default: 32)")
+    parser.add_argument("--device", type=str, default=None,
+                        help="Torch device (cpu, cuda)")
+    parser.add_argument("--model-path", type=str, default=None,
+                        help="Path to model checkpoint (overrides default "
+                             "for the language)")
+    parser.add_argument("--enhance", action="store_true", default=None,
+                        help="Apply rule-based cleanup after postprocessing")
+    parser.add_argument("--backend", type=str, default=None,
+                        help="Normalization backend (ufal, mfr, llm, cascade)")
+    parser.add_argument("--backend-config", type=str, default=None,
+                        help="Path to backend config YAML file")
+
+    # -- Merge repair --
+    if FeatureSet.MERGE_REPAIR in feature_set:
+        parser.add_argument("--merge-repair", action="store_true",
+                            default=None,
+                            help="Enable merge-repair heuristic")
+
+    # -- Dictionary validation --
+    if FeatureSet.DICT_VALIDATION in feature_set:
+        parser.add_argument("--dict-validation", action="store_true",
+                            default=None,
+                            help="Enable Tier-1 dictionary validation "
+                                 "(requires --enhance)")
+        parser.add_argument("--dict-path", type=str, default=None,
+                            help="Path to dictionary JSONL file "
+                                 "(auto-detected if not set)")
+        parser.add_argument("--freq-path", type=str, default=None,
+                            help="Path to wortschatz *-words.txt file "
+                                 "(auto-detected if not set)")
+        parser.add_argument("--lambda-freq", type=float, default=None,
+                            help="Dictionary reranking weight (default: 0.5)")
+        parser.add_argument("--oov-penalty", type=float, default=None,
+                            help="Penalty for out-of-vocabulary words "
+                                 "(default: -5.0)")
+
+    # -- Abstention --
+    if FeatureSet.ABSTENTION in feature_set:
+        parser.add_argument("--abstain-below", type=float, default=None,
+                            help="Abstention threshold: revert to original "
+                                 "if score < value")
+        parser.add_argument("--abstain-margin", type=float, default=None,
+                            help="Abstention margin: revert if top-copy "
+                                 "margin < value")
+
+
+# ---------------------------------------------------------------------------
+# Config loading
+# ---------------------------------------------------------------------------
+
+def load_normalizer_config(args: argparse.Namespace) -> NormalizerConfig:
+    """Build a ``NormalizerConfig`` from parsed CLI arguments.
+
+    Uses ``getattr`` with ``None`` fallback so that arguments omitted by
+    ``feature_set`` don't cause errors.
+    """
+    return NormalizerConfig(
+        lang=getattr(args, "lang", None),
+        bias=getattr(args, "bias", None),
+        casing=getattr(args, "casing", None),
+        batch_size=getattr(args, "batch_size", None),
+        device=getattr(args, "device", None),
+        model_path=getattr(args, "model_path", None),
+        merge_repair=getattr(args, "merge_repair", None),
+        enhance=getattr(args, "enhance", None),
+        backend=getattr(args, "backend", None),
+        backend_config_path=getattr(args, "backend_config", None),
+        dict_validation=getattr(args, "dict_validation", None),
+        dict_path=getattr(args, "dict_path", None),
+        freq_path=getattr(args, "freq_path", None),
+        lambda_freq=getattr(args, "lambda_freq", None),
+        oov_penalty=getattr(args, "oov_penalty", None),
+        abstain_below=getattr(args, "abstain_below", None),
+        abstain_margin=getattr(args, "abstain_margin", None),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+
+_DICT_DEFAULTS = {
+    "lambda_freq": 0.5,
+    "oov_penalty": -5.0,
+}
+
+# Dict-related flags that are meaningless without --dict-validation.
+_DICT_RELATED_FLAGS = ("dict_path", "freq_path", "lambda_freq", "oov_penalty")
+
+
+def validate_config(config: NormalizerConfig) -> None:
+    """Validate a ``NormalizerConfig``, raising on invalid combinations.
+
+    Checks:
+    - ``batch_size`` must be >= 1 when set.
+    - ``bias`` must be finite and > 0.
+    - ``--model-path`` requires an explicit ``--lang`` (not ``auto``).
+    - ``--dict-validation`` is only supported by the ``ufal`` backend.
+    - Dict-related flags without ``--dict-validation`` emit a warning.
+    """
+    # Range: batch_size
+    if config.batch_size is not None and config.batch_size < 1:
+        raise ValueError(
+            f"--batch-size must be >= 1, got {config.batch_size}"
+        )
+
+    # Range: bias. It reaches the postprocessor as math.log(bias), so zero or
+    # negative raises there and NaN/inf silently reorders the beam list. Fail
+    # here, where the message can name the option.
+    if config.bias is not None:
+        bias = config.bias
+        if not math.isfinite(bias) or bias <= 0:
+            raise ValueError(
+                f"--bias must be a finite number greater than 0, got {bias}. "
+                f"It is applied as log(bias) to the identity candidate's "
+                f"score, so 0 or a negative value has no meaning."
+            )
+
+    # model-path + lang=auto is a dead combination
+    if config.model_path and (config.lang is None or config.lang == "auto"):
+        raise ValueError(
+            "--model-path requires an explicit --lang (not 'auto'). "
+            "The model map is keyed by language code, so 'auto' would "
+            "create a key that is never looked up after language detection."
+        )
+
+    # dict-validation backend compatibility
+    resolved_backend = config.backend or "ufal"
+    if config.dict_validation and resolved_backend not in _DICT_VALIDATION_BACKENDS:
+        raise ValueError(
+            f"--dict-validation is only supported by the "
+            f"{', '.join(sorted(_DICT_VALIDATION_BACKENDS))} backend(s), "
+            f"but --backend is '{resolved_backend}'"
+        )
+
+    # Orphaned dict flags without --dict-validation
+    if not config.dict_validation:
+        orphaned = [
+            f"--{f.replace('_', '-')}"
+            for f in _DICT_RELATED_FLAGS
+            if getattr(config, f) is not None
+        ]
+        if orphaned:
+            logger.warning(
+                "%s ignored without --dict-validation",
+                ", ".join(orphaned),
+            )
+
+
+# ---------------------------------------------------------------------------
+# Factory
+# ---------------------------------------------------------------------------
+
+def build_normalizer(
+    config: NormalizerConfig,
+    *,
+    preflight: bool = True,
+    input_is_tokenized: bool = False,
+):
+    """Construct a ``Normalizer`` from *config*.
+
+    Handles YAML loading, model_map construction, dict-validation
+    injection into ``backend_config``, and the ``dict_validation``
+    implies ``enhance`` rule.  Does NOT handle input/output I/O.
+
+    Args:
+        config: Parsed CLI configuration.
+        input_is_tokenized: Forwarded to ``check_requirements()``. Set it for
+            commands whose input is already tokenized, so the preflight does
+            not demand a segmenter the run will never call.
+        preflight: Run ``Normalizer.check_requirements()`` before returning,
+            so every command fails immediately with the exact ``pip
+            install`` command instead of crashing once it has read its
+            input and started work. Set False for callers that only want
+            the object (e.g. tests, or code that will not run inference).
+
+    Returns a ``mlnorm.normalizer.Normalizer`` instance.
+
+    Raises:
+        ImportError: From the preflight check, naming the missing extra.
+    """
+    from mlnorm.normalizer import Normalizer
+
+    # Validate before building
+    validate_config(config)
+
+    # Model map
+    model_map = None
+    if config.model_path and config.lang:
+        model_map = {config.lang: config.model_path}
+
+    # Load backend config YAML
+    backend_config = None
+    if config.backend_config_path:
+        try:
+            import yaml
+        except ImportError:
+            raise ImportError(
+                "--backend-config requires pyyaml. "
+                "Install it with: pip install mlnorm[yaml]"
+            )
+        with open(config.backend_config_path, "r", encoding="utf-8") as f:
+            backend_config = yaml.safe_load(f)
+
+        # Validate YAML root is a mapping
+        if backend_config is not None and not isinstance(backend_config, dict):
+            raise ValueError(
+                f"--backend-config '{config.backend_config_path}' must "
+                f"contain a YAML mapping (got {type(backend_config).__name__})"
+            )
+
+    # Inject dict-validation flags into backend_config
+    if config.dict_validation:
+        backend_config = backend_config or {}
+        backend_config["dict_validation"] = True
+        if config.dict_path:
+            backend_config["dict_path"] = config.dict_path
+        if config.freq_path:
+            backend_config["freq_path"] = config.freq_path
+        backend_config["lambda_freq"] = (
+            config.lambda_freq if config.lambda_freq is not None
+            else _DICT_DEFAULTS["lambda_freq"]
+        )
+        backend_config["oov_penalty"] = (
+            config.oov_penalty if config.oov_penalty is not None
+            else _DICT_DEFAULTS["oov_penalty"]
+        )
+
+    # dict_validation implies enhance
+    enhance = config.enhance or False
+    if config.dict_validation and not enhance:
+        enhance = True
+
+    # Build kwargs, only passing non-None values so Normalizer defaults apply
+    kwargs: dict = {
+        "lang": config.lang or "auto",
+        "enhance": enhance,
+    }
+    if config.bias is not None:
+        kwargs["bias"] = config.bias
+    if config.casing is not None:
+        kwargs["casing"] = config.casing
+    if config.batch_size is not None:
+        kwargs["batch_size"] = config.batch_size
+    if config.device is not None:
+        kwargs["device"] = config.device
+    if model_map is not None:
+        kwargs["model_map"] = model_map
+    if config.merge_repair is not None:
+        kwargs["merge_repair"] = config.merge_repair
+    if config.backend is not None:
+        kwargs["backend"] = config.backend
+    if backend_config is not None:
+        kwargs["backend_config"] = backend_config
+    if config.abstain_below is not None:
+        kwargs["abstain_below"] = config.abstain_below
+    if config.abstain_margin is not None:
+        kwargs["abstain_margin"] = config.abstain_margin
+
+    normalizer = Normalizer(**kwargs)
+
+    if preflight:
+        normalizer.check_requirements(input_is_tokenized=input_is_tokenized)
+
+    return normalizer

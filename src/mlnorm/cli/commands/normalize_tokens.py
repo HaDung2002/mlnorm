@@ -1,0 +1,831 @@
+"""normalize-tokens subcommand — normalize pre-tokenized JSONL sentences."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from typing import Optional
+
+from mlnorm.cli.normalizer_config import (
+    FeatureSet,
+    add_normalizer_arguments,
+    build_normalizer,
+    load_normalizer_config,
+)
+
+
+def _add_normalize_tokens_args(parser: argparse.ArgumentParser) -> None:
+    # Single-file mode
+    parser.add_argument("--input", type=str, default=None,
+                        help="Input JSONL file (one sentence per line: "
+                             '{"sentence_idx": N, "tokens": [...]})')
+    parser.add_argument("--output", type=str, default=None,
+                        help="Output JSONL file (same format with normalized tokens)")
+    # Directory mode
+    parser.add_argument("--input-dir", type=str, default=None,
+                        help="Input directory containing .tokens.jsonl files "
+                             "(processes all files recursively)")
+    parser.add_argument("--output-dir", type=str, default=None,
+                        help="Output directory (mirrors input structure)")
+    parser.add_argument("--glob", type=str, default="**/*.tokens.jsonl",
+                        help="Glob pattern for finding input files in directory "
+                             "mode (default: **/*.tokens.jsonl)")
+    parser.add_argument("--strip-punct", action="store_true",
+                        help="Strip leading/trailing punctuation from each "
+                             "token before normalization and reattach after "
+                             "(e.g. 'Trung,' -> strip ',' -> normalize "
+                             "'Trung' -> reattach ',')")
+    parser.add_argument("--split-sentences", action="store_true",
+                        help="Split long token lists into sub-sentences at "
+                             "sentence-ending punctuation (.!?) before "
+                             "normalization and merge back (recommended for "
+                             "paragraph-length token lists like VNTC)")
+    parser.add_argument("--max-tokens", type=int, default=None,
+                        help="Cap on sentence length (or sub-sentence length "
+                             "after --split-sentences). Under the default "
+                             "strict execution an over-long sentence is "
+                             "REFUSED before the backend loads; only with "
+                             "strict execution disabled is it copied "
+                             "unchanged, which CHANGES predictions. To bound "
+                             "memory without either effect, use "
+                             "--batch-tokens.")
+    parser.add_argument("--protect-tokens", action="store_true",
+                        help="Copy @mentions, #hashtags, URLs and e-mail "
+                             "addresses verbatim — the whole slot, or wrapped "
+                             "in punctuation such as '(@u)' — with any backend "
+                             "and with or without --strip-punct (e.g. '@u' "
+                             "stays '@u' instead of becoming '@you'). Words "
+                             "that merely contain '@' or '.' (d@mn, t.i.) are "
+                             "not identifiers. With --backend llm these slots "
+                             "are never sent to the model; the LLM backend "
+                             "already protects them, plus emoji and numbers, "
+                             "unless its enforce_passthrough is false.")
+    parser.add_argument("--order", type=str, default="input",
+                        choices=["input", "sentence-idx"],
+                        help="Record order. 'input' (default) streams in file "
+                             "order and fails on a backwards sentence_idx; "
+                             "'sentence-idx' buffers the whole file and sorts. "
+                             "Sorting silently changes line order, so it must "
+                             "be asked for.")
+    parser.add_argument("--batch-sentences", type=int, default=None,
+                        help="Runner batch size in records (default 2000). "
+                             "Bounds runner memory; unrelated to --batch-size, "
+                             "which is a model/backend knob.")
+    parser.add_argument("--batch-tokens", type=int, default=None,
+                        help="Runner batch size in tokens (default 200000). "
+                             "Bounds runner memory on files with very long "
+                             "records.")
+    parser.add_argument("--on-no-match", type=str, default="error",
+                        choices=["error", "warn"],
+                        help="Directory mode: what to do when the glob matches "
+                             "no file. Default 'error', so a wrong path is not "
+                             "reported as a completed run.")
+    parser.add_argument("--require-ids", action="store_true",
+                        help="Require every input record to carry its own "
+                             "sentence_idx, and refuse to reorder. Use for a "
+                             "RAW->SYS workflow, where a prediction is "
+                             "addressed by (file, sentence_idx, slot_index) "
+                             "and an id invented here would not be the "
+                             "source's.")
+    parser.add_argument("--manifest", type=str, default=None,
+                        help="Write a JSON run manifest here: resolved "
+                             "dictionary artifact and provenance, options, and "
+                             "per-file record/token/change counts.")
+    parser.add_argument("--llm-trace-dir", type=str, default=None,
+                        help="Trace every stage of an LLM run into this NEW "
+                             "(or empty) directory: exact requests, raw "
+                             "provider responses, parser results, backend "
+                             "candidates, final tokens, what was written and "
+                             "whether the output was published. Off by "
+                             "default; changes no request or output. LLM "
+                             "backend with provider openai/local only. The "
+                             "trace holds corpus text and model output; it "
+                             "never holds credentials. Inspect with "
+                             "scripts/inspect_llm_trace.py.")
+    parser.add_argument("--checkpoint", type=str, default=None,
+                        help="Single-file mode: append every finished batch's "
+                             "final tokens to this NEW checkpoint file, bound "
+                             "to the input, output, options and backend "
+                             "settings, so a failed file can be resumed. The "
+                             "output is still published only on success.")
+    parser.add_argument("--resume-checkpoint", type=str, default=None,
+                        help="Resume from an earlier attempt's checkpoint "
+                             "(needs --checkpoint, a new path). It is verified "
+                             "before any inference; its committed records are "
+                             "restored without inference and processing "
+                             "continues at the first uncommitted record. An "
+                             "incompatible or damaged checkpoint fails the run.")
+    # NORMALIZE_TOKENS: core + dict_validation + abstention (no merge_repair)
+    add_normalizer_arguments(parser, FeatureSet.NORMALIZE_TOKENS)
+
+
+def _same_file(a: str, b: str) -> bool:
+    """
+    Whether *a* and *b* are the same file on disk.
+
+    Inode identity, not path comparison: a hard link gives one file two names
+    whose ``realpath``s differ, so comparing resolved paths cannot see it.
+    """
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _collides(manifest: str, target: str) -> bool:
+    """Whether writing *manifest* would land on *target*."""
+    if _same_file(manifest, target):
+        return True
+    # samefile needs both to exist; the manifest usually does not yet.
+    return os.path.realpath(manifest) == os.path.realpath(target)
+
+
+def _check_manifest_path(args) -> None:
+    """
+    Refuse a manifest path that would land on the input or the output.
+
+    The manifest is written on both the success and the failure path, so a
+    collision here destroys data even when the run itself was rejected. This is
+    the cheap, up-front pass: explicit single-file paths and the two tree roots.
+    :func:`_check_manifest_against` runs the exact-destination pass once the
+    file list is known.
+    """
+    manifest = getattr(args, "manifest", None)
+    if not manifest:
+        return
+
+    target = os.path.realpath(manifest)
+    conflicts: list[str] = []
+
+    for label, path in (("--input", args.input), ("--output", args.output)):
+        if path and _collides(manifest, path):
+            conflicts.append(f"{label} ({path})")
+
+    for label, path in (("--input-dir", args.input_dir),
+                        ("--output-dir", args.output_dir)):
+        if not path:
+            continue
+        root = os.path.realpath(path)
+        if target == root or target.startswith(root + os.sep):
+            conflicts.append(f"{label} ({path})")
+
+    _reject_manifest(manifest, conflicts)
+
+
+def _check_manifest_against(args, paths: list[tuple[str, str]]) -> None:
+    """
+    Refuse a manifest that lands on any file the run will read or write.
+
+    The root-prefix test in :func:`_check_manifest_path` cannot see a
+    destination that leaves its tree through a symlinked parent, so the
+    resolved file list is checked too — by inode where the file exists, which
+    also catches a hard link.
+
+    Args:
+        args: Parsed arguments, for the manifest path.
+        paths: ``(label, path)`` pairs for every input and destination.
+    """
+    manifest = getattr(args, "manifest", None)
+    if not manifest:
+        return
+    conflicts = [
+        f"{label} ({path})" for label, path in paths
+        if _collides(manifest, path)
+    ]
+    _reject_manifest(manifest, conflicts)
+
+
+def _reject_manifest(manifest: str, conflicts: list[str]) -> None:
+    """Exit with a usable message when the manifest would overwrite data."""
+    if not conflicts:
+        return
+    print(
+        f"error: --manifest {manifest} resolves onto "
+        f"{', '.join(sorted(set(conflicts)))}. Writing the manifest there "
+        f"would overwrite data; choose a path outside the input and output.",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+
+def _sum_counters(reports) -> dict:
+    """Add up each file's backend policy counters."""
+    total: dict = {}
+    for r in reports:
+        for key, value in getattr(r, "backend_counters", {}).items():
+            total[key] = total.get(key, 0) + value
+    return total
+
+
+def _sum_requests(reports) -> dict:
+    total: dict = {}
+    for r in reports:
+        for key, value in r.requests.items():
+            total[key] = total.get(key, 0) + value
+    return total
+
+
+def _collect_artifact_info(nz, lang: str) -> dict:
+    """Describe the artifact the backend actually loaded, for the manifest."""
+    info: dict = {"requested_lang": lang}
+    try:
+        backend = nz._ensure_backend()
+        info["backend"] = getattr(backend, "name", None)
+        describe = getattr(backend, "describe_source", None)
+        if not callable(describe):
+            return info
+
+        # "auto" is never an artifact name: under language detection the
+        # backend may have loaded several dictionaries, and none of them is
+        # called "auto". Ask the backend what it actually holds, and fall back
+        # to the requested language for backends that cannot say.
+        loaded = getattr(backend, "loaded_languages", None)
+        langs = list(loaded()) if callable(loaded) else []
+        if not langs and lang and lang != "auto":
+            langs = [lang]
+
+        artifacts = {}
+        for resolved in langs:
+            src = describe(resolved)
+            if src is None:
+                continue
+            # Keep everything the backend reported. A fixed key list was
+            # shaped around dictionaries, so a checkpoint's revision,
+            # tokenizer source, sentinel convention and target format were
+            # collected and then dropped — leaving two runs with different
+            # models recorded identically.
+            entry = dict(src)
+            path = src.get("path")
+            if path and os.path.isfile(path):
+                h = hashlib.sha256()
+                with open(path, "rb") as f:
+                    for chunk in iter(lambda: f.read(1 << 20), b""):
+                        h.update(chunk)
+                entry["checksum"] = f"sha256:{h.hexdigest()}"
+            artifacts[resolved] = entry
+
+        info["languages_loaded"] = sorted(artifacts)
+        info["artifacts"] = artifacts
+        # Single-language runs keep the flat key they have always had.
+        if len(artifacts) == 1:
+            info["artifact"] = next(iter(artifacts.values()))
+        elif not artifacts:
+            info["artifact"] = None
+    except Exception as exc:                                  # noqa: BLE001
+        # A manifest is a record, not a gate: never fail the run over it.
+        info["artifact_error"] = str(exc)
+    return info
+
+
+# CLI options recorded in a trace header (paths and switches; nothing secret).
+_TRACE_COMMAND_KEYS = (
+    "input", "output", "input_dir", "output_dir", "glob", "lang", "backend",
+    "backend_config", "strip_punct", "split_sentences", "max_tokens",
+    "protect_tokens", "order", "require_ids", "batch_sentences",
+    "batch_tokens", "abstain_below", "abstain_margin", "manifest",
+)
+
+
+def _check_trace_path(args) -> None:
+    """The trace directory must not overlap the run's inputs and outputs."""
+    from mlnorm.llm_trace import LlmTraceError
+    trace = os.path.realpath(args.llm_trace_dir)
+    for label in ("input", "output", "manifest"):
+        path = getattr(args, label, None)
+        if not path:
+            continue
+        real = os.path.realpath(path)
+        if real == trace or real.startswith(trace + os.sep):
+            raise LlmTraceError(
+                f"--llm-trace-dir {args.llm_trace_dir} would hold --{label} "
+                f"{path}; use a separate directory")
+    for label in ("input_dir", "output_dir"):
+        path = getattr(args, label, None)
+        if not path:
+            continue
+        root = os.path.realpath(path)
+        if trace == root or trace.startswith(root + os.sep) or root.startswith(trace + os.sep):
+            raise LlmTraceError(
+                f"--llm-trace-dir {args.llm_trace_dir} overlaps "
+                f"--{label.replace('_', '-')} {path}; use a separate directory")
+
+
+def _open_llm_trace(args, nz):
+    """
+    Validate and open the trace before inference, or exit 2.
+
+    Refused: a backend other than ``llm``, an LLM provider whose adapter does
+    not report the SDK response, a directory that is not new/empty or that
+    overlaps the run's files, and one that cannot be written.
+    """
+    from mlnorm.backends.llm.parsing import TOKEN_SCHEMA_VERSION
+    from mlnorm.backends.llm.prompts import TOKEN_PROMPT_VERSION, TOKEN_PROTOCOL
+    from mlnorm.llm_trace import (
+        TRACE_FORMAT, LlmTraceError, TraceWriter, backend_settings, file_sha256,
+    )
+    from mlnorm.normalizer import _check_traceable
+
+    try:
+        backend = nz._ensure_backend()
+        _check_traceable(backend)
+        _check_trace_path(args)
+        config_path = getattr(args, "backend_config", None)
+        header = {
+            "command": {k: getattr(args, k, None) for k in _TRACE_COMMAND_KEYS
+                        if hasattr(args, k)},
+            "backend": "llm",
+            "backend_config_sha256": file_sha256(config_path) if config_path else None,
+            "backend_settings": backend_settings(backend.cfg),
+            "versions": {"trace_format": TRACE_FORMAT, "mlnorm": _version(),
+                         "prompt": TOKEN_PROMPT_VERSION, "protocol": TOKEN_PROTOCOL,
+                         "schema": TOKEN_SCHEMA_VERSION},
+            "observability": {
+                "text": "response.text is exactly what the provider adapter "
+                        "handed to the pipeline; provider_metadata."
+                        "message_content says whether the SDK's "
+                        "message.content was identical and holds it if not.",
+                "attempts": "response.attempts lists the provider.complete() "
+                            "calls mlnorm made for one request (max_retries, "
+                            "transient failures only), with error class and "
+                            "wait. mlnorm builds its SDK clients with "
+                            "max_retries=0, so each is one SDK call "
+                            "(provider_metadata.sdk_client_max_retries shows "
+                            "what the client had); HTTP-level detail below "
+                            "the SDK is not observed.",
+                "recovery": "a rejected response (incomplete or invalid) is "
+                            "never cached or partly used; request.recovery "
+                            "marks retries ('.retryN') and split parts "
+                            "('.splitK') of the rejected request.",
+                "cache": "source=cache marks a cache hit, never an API call; "
+                         "a cached response's id, returned model and "
+                         "fingerprint are unknown.",
+            },
+        }
+        writer = TraceWriter(args.llm_trace_dir, header=header)
+    except LlmTraceError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(2)
+    print(f"  llm trace → {writer.directory} (run {writer.run_id})")
+    return writer
+
+
+def _finish_llm_trace(trace, status: str, reason) -> Optional[dict]:
+    """
+    Close the trace; its reference and final state go into the manifest.
+
+    *reason* is the run's exception (recorded by type — and message only for
+    mlnorm's own errors, see ``describe_exception``) or a message of ours.
+    """
+    if trace is None:
+        return None
+    from mlnorm.llm_trace import TRACE_FORMAT, LlmTraceError, describe_exception
+    info = {"dir": trace.directory, "format": TRACE_FORMAT,
+            "run_id": trace.run_id, "status": status}
+    if isinstance(reason, BaseException):
+        reason = describe_exception(reason)
+    try:
+        trace.finish(status, reason)
+    except LlmTraceError as exc:
+        info.update(status="finalize_failed", error=str(exc))
+        print(f"error: {exc}", file=sys.stderr)
+    return info
+
+
+def _run_normalize_tokens(args: argparse.Namespace) -> None:
+    """Normalize pre-tokenized sentences from JSONL file(s)."""
+
+    # Validate mutually exclusive modes
+    has_file = args.input is not None
+    has_dir = getattr(args, "input_dir", None) is not None
+    if has_file == has_dir:
+        print("error: specify either --input/--output (single file) "
+              "or --input-dir/--output-dir (directory), not both",
+              file=sys.stderr)
+        sys.exit(2)
+
+    if has_file and not args.output:
+        print("error: --output is required with --input", file=sys.stderr)
+        sys.exit(2)
+    if has_dir and not args.output_dir:
+        print("error: --output-dir is required with --input-dir",
+              file=sys.stderr)
+        sys.exit(2)
+
+    checkpoint = getattr(args, "checkpoint", None)
+    resume_checkpoint = getattr(args, "resume_checkpoint", None)
+    if (checkpoint or resume_checkpoint) and not has_file:
+        print("error: --checkpoint/--resume-checkpoint need --input/--output "
+              "(single-file mode)", file=sys.stderr)
+        sys.exit(2)
+    if resume_checkpoint and not checkpoint:
+        print("error: --resume-checkpoint needs --checkpoint (a new path for "
+              "this attempt)", file=sys.stderr)
+        sys.exit(2)
+    if checkpoint:
+        others = [args.input, args.output, getattr(args, "manifest", None), resume_checkpoint]
+        if any(o and os.path.realpath(o) == os.path.realpath(checkpoint) for o in others):
+            print(f"error: --checkpoint {checkpoint} resolves onto another file "
+                  f"of this run", file=sys.stderr)
+            sys.exit(2)
+
+    # Before anything is built or written: the manifest must not land on data.
+    _check_manifest_path(args)
+
+    config = load_normalizer_config(args)
+    # Pre-tokenized input never runs a segmenter, so the preflight must not
+    # demand one (ja/th would otherwise be unrunnable here).
+    try:
+        nz = build_normalizer(config, input_is_tokenized=True)
+    except ImportError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    from mlnorm.runners import (
+        DEFAULT_BATCH_SENTENCES,
+        DEFAULT_BATCH_TOKENS,
+        FileReport,
+        TokenJsonlError,
+        normalize_tokens_dir,
+        normalize_tokens_file,
+        enumerate_token_paths,
+        plan_token_jobs,
+    )
+
+    # Resolve the destinations before anything is written, so the manifest can
+    # be checked against the files this run will actually touch — a root-prefix
+    # test cannot see a destination that leaves its tree through a symlink.
+    # Done after the normalizer exists so that a planning failure is still
+    # recorded in the manifest rather than vanishing into the exit status.
+    jobs = None
+    plan_failure: Optional[str] = None
+    if has_dir:
+        try:
+            jobs = plan_token_jobs(
+                args.input_dir, args.output_dir,
+                glob_pattern=args.glob, on_no_match=args.on_no_match,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            plan_failure = str(exc)
+        except Exception as exc:                              # noqa: BLE001
+            plan_failure = f"{type(exc).__name__}: {exc}"
+
+    if plan_failure is not None:
+        print(f"error: {plan_failure}", file=sys.stderr)
+        # No authoritative destination list, but the files at stake can still
+        # be enumerated — and must be, before the manifest is written. A run
+        # rejected for its own reasons must not become the reason data is lost.
+        touched, complete = enumerate_token_paths(
+            args.input_dir, args.output_dir, glob_pattern=args.glob,
+        )
+        if complete:
+            _check_manifest_against(args, touched)
+        elif getattr(args, "manifest", None):
+            # The tree could not be walked, so "nothing collides" is unproven.
+            # An empty list is the absence of an answer, not a safe answer.
+            print(
+                f"error: could not enumerate {args.input_dir} to check "
+                f"--manifest {args.manifest} for collisions; refusing to "
+                f"write the manifest.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        _safe_write_manifest(args, nz, [], ok=False, reason=plan_failure)
+        sys.exit(1)
+
+    if jobs is not None:
+        touched = (
+            [("input", j.src) for j in jobs]
+            + [("output", j.dst) for j in jobs]
+        )
+    else:
+        touched = [("--input", args.input), ("--output", args.output)]
+    # Refuses and exits without writing: a colliding manifest is not recorded
+    # by overwriting the very data it collides with.
+    _check_manifest_against(args, touched)
+
+    # Tracing is set up — and refused — before any inference: a run that was
+    # asked for a trace must not run without one.
+    trace = _open_llm_trace(args, nz) if getattr(args, "llm_trace_dir", None) else None
+
+    runner_kwargs = dict(
+        lang=args.lang,
+        strip_punct=args.strip_punct,
+        split_sentences=args.split_sentences,
+        max_tokens=args.max_tokens,
+        protect_tokens=args.protect_tokens,
+        order=args.order,
+        batch_sentences=args.batch_sentences or DEFAULT_BATCH_SENTENCES,
+        batch_tokens=args.batch_tokens or DEFAULT_BATCH_TOKENS,
+        require_ids=args.require_ids,
+    )
+    if trace is not None:
+        runner_kwargs["trace"] = trace
+    if checkpoint:
+        from mlnorm.checkpoint import backend_identity
+        runner_kwargs.update(
+            checkpoint=checkpoint, resume_checkpoint=resume_checkpoint,
+            checkpoint_identity={
+                "backend": backend_identity(
+                    nz, _backend_config_snapshot(getattr(args, "backend_config", None))),
+                # Options that change predictions; device/paths do not.
+                "normalizer": {name: getattr(args, name) for name in (
+                    "backend", "bias", "casing", "abstain_below", "abstain_margin",
+                    "batch_size", "dict_validation", "lambda_freq", "oov_penalty",
+                    "enhance", "merge_repair", "model_path") if hasattr(args, name)},
+                "token_abstention": _token_abstention(nz),
+            })
+
+    reports: list[FileReport] = []
+    total = 0
+    failure: Optional[str] = None
+    failure_exc: Optional[BaseException] = None
+    try:
+        if has_dir:
+            total = normalize_tokens_dir(
+                nz, args.input_dir, args.output_dir,
+                glob_pattern=args.glob,
+                on_no_match=args.on_no_match,
+                reports=reports,
+                **runner_kwargs,
+            )
+            destination = args.output_dir
+        else:
+            rep = FileReport(args.input, args.output)
+            reports.append(rep)
+            total = normalize_tokens_file(
+                nz, args.input, args.output, report=rep, **runner_kwargs,
+            )
+            destination = args.output
+    except (FileNotFoundError, ValueError, TokenJsonlError) as exc:
+        failure = str(exc)
+        failure_exc = exc
+    except Exception as exc:                                  # noqa: BLE001
+        # Anything else — a backend RuntimeError, an OSError mid-write — is
+        # still a failed run. Leaving the previous manifest in place would let
+        # it claim ok=true for work that never finished.
+        failure = f"{type(exc).__name__}: {exc}"
+        failure_exc = exc
+    except BaseException as exc:                              # Ctrl-C, SystemExit
+        reason = f"{type(exc).__name__}: {exc}" or type(exc).__name__
+        trace_info = _finish_llm_trace(trace, "interrupted", exc)
+        _safe_write_manifest(
+            args, nz, reports, ok=False, reason=reason, trace_info=trace_info,
+        )
+        raise
+
+    # "Nothing was written" is a failure too: a wrong path or an empty input is
+    # a result the caller has to see, not a completed run. Decide the outcome
+    # *before* recording it, so the manifest cannot claim success while the
+    # process exits non-zero.
+    if failure is None and total == 0:
+        failure = "no records were written"
+
+    trace_info = _finish_llm_trace(
+        trace, "completed" if failure is None else "failed",
+        failure_exc if failure_exc is not None else failure,
+    )
+    if trace_info is not None and trace_info["status"] == "finalize_failed" and failure is None:
+        failure = f"LlmTraceError: {trace_info['error']}"
+
+    _safe_write_manifest(args, nz, reports, ok=failure is None, reason=failure,
+                         trace_info=trace_info)
+
+    if failure is not None:
+        print(f"error: {failure}", file=sys.stderr)
+        sys.exit(1)
+
+    n_files = len(reports)
+    n_empty = sum(1 for r in reports if r.status == "empty")
+    changed = sum(r.changed_tokens for r in reports)
+    tokens = sum(r.tokens for r in reports)
+
+    if has_dir:
+        print(f"\nDone. {total} record(s) in {n_files} file(s) → {destination}")
+    else:
+        print(f"Wrote {total} record(s) to {destination}")
+    print(f"  {tokens} token(s), {changed} changed"
+          + (f", {n_empty} file(s) had no records" if n_empty else ""))
+
+
+def _safe_write_manifest(
+    args, nz, reports, *, ok: bool, reason: Optional[str] = None,
+    trace_info: Optional[dict] = None,
+) -> None:
+    """
+    Write the manifest, never raising.
+
+    On the failure path the manifest is a record of what went wrong; a second
+    problem while writing it must not replace the first in the exit status.
+    """
+    try:
+        _write_manifest(args, nz, reports, ok=ok, reason=reason,
+                        trace_info=trace_info)
+    except Exception as exc:                                  # noqa: BLE001
+        print(f"warning: could not write manifest: "
+              f"{type(exc).__name__}: {exc}", file=sys.stderr)
+
+
+def _write_manifest(
+    args, nz, reports, *, ok: bool, reason: Optional[str] = None,
+    trace_info: Optional[dict] = None,
+) -> None:
+    """
+    Write the run manifest, if one was requested.
+
+    Everything needed to repeat the run goes in, and the two kinds of value
+    are kept apart: ``requested`` is what the caller typed, ``resolved`` is
+    what the run actually used. A batch size of ``null`` in ``requested`` and
+    ``2000`` in ``resolved`` is the difference between "unset" and "defaulted",
+    which a single merged view cannot express.
+
+    The backend config is snapshotted by content, not referenced by path. The
+    wrapper script builds its config in a temp file and deletes it on exit, so
+    a recorded path alone describes a file that no longer exists.
+    """
+    if not getattr(args, "manifest", None):
+        return
+
+    from mlnorm.runners import DEFAULT_BATCH_SENTENCES, DEFAULT_BATCH_TOKENS
+
+    # Exactly as given on the command line: None means "not specified".
+    requested = {
+        name: getattr(args, name) for name in (
+            "lang", "backend", "strip_punct", "protect_tokens",
+            "split_sentences", "max_tokens", "order", "require_ids",
+            "batch_sentences", "batch_tokens",
+            "bias", "casing", "abstain_below", "abstain_margin",
+            "batch_size", "device", "dict_validation", "lambda_freq",
+            "oov_penalty", "enhance", "merge_repair", "model_path",
+            "backend_config",
+        ) if hasattr(args, name)
+    }
+
+    # What the run used, after defaults and profile resolution.
+    auto_lang = (args.lang or getattr(nz, "default_lang", None)) == "auto"
+    resolved: dict = {
+        "lang": args.lang or getattr(nz, "default_lang", None),
+        "batch_sentences": args.batch_sentences or DEFAULT_BATCH_SENTENCES,
+        "batch_tokens": args.batch_tokens or DEFAULT_BATCH_TOKENS,
+        # Language detection makes a record's prediction depend on its own
+        # text, so the runner keeps each file on one call. Recorded because it
+        # changes how the batch options behave, not whether they were set.
+        "batching_disabled_for_auto_lang": auto_lang,
+        # The execution contract this run enforced. A COPY standing in for a
+        # failed call, or a synthesised id, would make a run look complete
+        # when it was not; recording the policy says which guarantees hold.
+        "require_ids": bool(getattr(args, "require_ids", False)),
+        "strict_execution": True,
+    }
+    resolved.update(_resolved_profile(nz, args.lang))
+    resolved["token_abstention"] = _token_abstention(nz)
+    resolved["backend_config"] = _backend_config_snapshot(
+        getattr(args, "backend_config", None)
+    )
+
+    manifest = {
+        "ok": ok,
+        "created": datetime.now(timezone.utc).isoformat(),
+        "mlnorm_version": _version(),
+        "paths": {
+            "input": args.input or args.input_dir,
+            "output": args.output or args.output_dir,
+            "glob": args.glob if args.input_dir else None,
+            "on_no_match": args.on_no_match if args.input_dir else None,
+        },
+        "command": {"requested": requested, "resolved": resolved},
+        # "resources" is the backend-neutral name: for MFR these are
+        # dictionaries, for UFAL they are checkpoints and tokenizers. The
+        # older "dictionary" key is kept so existing readers keep working.
+        "resources": _collect_artifact_info(nz, args.lang),
+        "files": [r.to_dict() for r in reports],
+        "totals": {
+            "files": len(reports),
+            "records": sum(r.records for r in reports),
+            "tokens": sum(r.tokens for r in reports),
+            "changed_tokens": sum(r.changed_tokens for r in reports),
+            "empty_outputs": sum(r.empty_outputs for r in reports),
+            # Summed from per-file counts, each taken for its own file only.
+            "backend_counters": _sum_counters(reports),
+            # Resume provenance: records restored from a checkpoint without
+            # inference, and responses by source (provider / cache replay).
+            "restored_records": sum(r.restored_records for r in reports),
+            "requests": _sum_requests(reports),
+        },
+    }
+    manifest["dictionary"] = manifest["resources"]
+    if trace_info is not None:
+        manifest["llm_trace"] = trace_info
+    if reason:
+        manifest["reason"] = reason
+
+    path = args.manifest
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+
+    # Write a fresh file and rename it into place. Opening the destination
+    # directly would write *through* a symlink or a hard link, destroying
+    # whatever shares the inode; replacing the name leaves the other name's
+    # content intact. O_EXCL means the temp name is never an existing link
+    # either, and the rename keeps a crash from leaving a half-written record.
+    tmp_path = f"{path}.tmp-{os.getpid()}"
+    try:
+        fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(manifest, f, ensure_ascii=False, indent=2)
+        except BaseException:
+            os.unlink(tmp_path)
+            raise
+        os.replace(tmp_path, path)
+    except OSError as exc:
+        print(f"warning: could not write manifest {path}: {exc}",
+              file=sys.stderr)
+        return
+    print(f"  manifest → {path}")
+
+
+def _token_abstention(nz) -> Optional[dict]:
+    """The abstain_below token mode uses and its source (LLM precedence)."""
+    try:
+        backend = nz._ensure_backend()
+        effective = getattr(backend, "effective_abstain_below", None)
+        if callable(effective):
+            value, source = effective(getattr(nz, "abstain_below", None))
+        else:
+            value = getattr(nz, "abstain_below", None)
+            source = "normalizer" if value is not None else None
+        return {"abstain_below": value, "source": source,
+                "abstain_margin": getattr(nz, "abstain_margin", None)}
+    except Exception as exc:                                  # noqa: BLE001
+        return {"error": f"{type(exc).__name__}"}
+
+
+def _resolved_profile(nz, lang: Optional[str]) -> dict:
+    """
+    The prediction-affecting settings as the Normalizer resolved them.
+
+    ``bias`` and ``casing`` default to None on the command line but always have
+    a concrete value at inference time, taken from the language profile. The
+    null is what the caller omitted; this is what ran.
+    """
+    out: dict = {}
+    try:
+        effective = lang or getattr(nz, "default_lang", None)
+        out["bias_requested"] = getattr(nz, "bias", None)
+        out["casing_requested"] = getattr(nz, "casing", None)
+        if effective and effective != "auto":
+            from mlnorm.profiles import get_profile
+            profile = get_profile(
+                effective,
+                bias=getattr(nz, "bias", None),
+                casing=getattr(nz, "casing", None),
+            )
+            out["bias"] = getattr(profile, "bias", None)
+            out["casing"] = getattr(profile, "casing", None)
+        else:
+            # Under detection there is no single resolved value to record. The
+            # runner keeps each file on one backend call, so the language — and
+            # with it the profile — is resolved once per file, not per record.
+            out["bias"] = None
+            out["casing"] = None
+            out["profile_resolved_per_file"] = True
+    except Exception as exc:                                  # noqa: BLE001
+        out["profile_error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+def _backend_config_snapshot(path: Optional[str]) -> Optional[dict]:
+    """
+    Record the backend config by content as well as by path.
+
+    A path is not a record when the file is a temp file that its creator
+    deletes on exit. The parsed mapping is stored alongside a checksum so a
+    later run can be compared byte-for-byte.
+    """
+    if not path:
+        return None
+    snapshot: dict = {"path": path}
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+        snapshot["checksum"] = f"sha256:{hashlib.sha256(raw).hexdigest()}"
+        text = raw.decode("utf-8")
+        try:
+            import yaml
+            snapshot["content"] = yaml.safe_load(text)
+        except ImportError:
+            snapshot["content_text"] = text
+    except OSError as exc:
+        snapshot["error"] = str(exc)
+    return snapshot
+
+
+def _version() -> Optional[str]:
+    try:
+        from importlib.metadata import version
+        return version("mlnorm")
+    except Exception:                                        # noqa: BLE001
+        return None
