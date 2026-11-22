@@ -362,14 +362,23 @@ def load_yaml_file(path: str, flag: str, *, install: str = _YAML_INSTALL):
     try:
         return yaml.safe_load(text)
     except yaml.YAMLError as exc:
-        mark = getattr(exc, "problem_mark", None)
-        where = (f" at line {mark.line + 1}, column {mark.column + 1}"
-                 if mark is not None else "")
         raise ValueError(
-            f"{flag} '{path}' is not valid YAML{where} (the parser's details "
-            f"are not shown: they can quote the file, which may hold a "
-            f"credential)"
+            f"{flag} '{path}' is not valid YAML{yaml_error_position(exc)} (the "
+            f"parser's details are not shown: they can quote the file, which "
+            f"may hold a credential)"
         ) from None
+
+
+def yaml_error_position(exc) -> str:
+    """
+    Where a YAML syntax error is (`` at line L, column C``), or ``""``.
+
+    Only the position: the parser's own description can quote the file.
+    """
+    mark = getattr(exc, "problem_mark", None)
+    if mark is None:
+        return ""
+    return f" at line {mark.line + 1}, column {mark.column + 1}"
 
 
 def build_normalizer(

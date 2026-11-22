@@ -93,8 +93,14 @@ def _add_normalize_tokens_args(parser: argparse.ArgumentParser) -> None:
                              "source's.")
     parser.add_argument("--manifest", type=str, default=None,
                         help="Write a JSON run manifest here: resolved "
-                             "dictionary artifact and provenance, options, and "
-                             "per-file record/token/change counts.")
+                             "dictionary artifact and provenance, options, "
+                             "per-file record/token/change counts, and the "
+                             "--backend-config content without credentials "
+                             "(api_key, endpoint user info and query). The "
+                             "file's checksum is recorded only when that "
+                             "content accounts for the whole file: no "
+                             "credential, no value replaced by a duplicate key "
+                             "or merge, no comment.")
     parser.add_argument("--llm-trace-dir", type=str, default=None,
                         help="Trace every stage of an LLM run into this NEW "
                              "(or empty) directory: exact requests, raw "
@@ -327,7 +333,7 @@ def _open_llm_trace(args, nz):
     from mlnorm.backends.llm.parsing import TOKEN_SCHEMA_VERSION
     from mlnorm.backends.llm.prompts import TOKEN_PROMPT_VERSION, TOKEN_PROTOCOL
     from mlnorm.llm_trace import (
-        TRACE_FORMAT, LlmTraceError, TraceWriter, backend_settings, file_sha256,
+        TRACE_FORMAT, LlmTraceError, TraceWriter, backend_settings,
     )
     from mlnorm.normalizer import _check_traceable
 
@@ -335,12 +341,15 @@ def _open_llm_trace(args, nz):
         backend = nz._ensure_backend()
         _check_traceable(backend)
         _check_trace_path(args)
-        config_path = getattr(args, "backend_config", None)
+        # The checksum follows the manifest's rule: recorded only when the
+        # file is shown to hold no credential, withheld with the reason else.
+        config_record = _manifest_backend_config(getattr(args, "backend_config", None)) or {}
+        checksum = config_record.get("checksum")
         header = {
             "command": {k: getattr(args, k, None) for k in _TRACE_COMMAND_KEYS
                         if hasattr(args, k)},
             "backend": "llm",
-            "backend_config_sha256": file_sha256(config_path) if config_path else None,
+            "backend_config_sha256": checksum.split(":", 1)[1] if checksum else None,
             "backend_settings": backend_settings(backend.cfg),
             "versions": {"trace_format": TRACE_FORMAT, "mlnorm": _version(),
                          "prompt": TOKEN_PROMPT_VERSION, "protocol": TOKEN_PROTOCOL,
@@ -367,6 +376,8 @@ def _open_llm_trace(args, nz):
                          "fingerprint are unknown.",
             },
         }
+        if "checksum_withheld" in config_record:
+            header["backend_config_checksum_withheld"] = config_record["checksum_withheld"]
         writer = TraceWriter(args.llm_trace_dir, header=header)
     except LlmTraceError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -476,9 +487,9 @@ def _run_normalize_tokens(args: argparse.Namespace) -> None:
                 glob_pattern=args.glob, on_no_match=args.on_no_match,
             )
         except (FileNotFoundError, ValueError) as exc:
-            plan_failure = str(exc)
+            plan_failure = _failure_text(exc, with_type=False)
         except Exception as exc:                              # noqa: BLE001
-            plan_failure = f"{type(exc).__name__}: {exc}"
+            plan_failure = _failure_text(exc)
 
     if plan_failure is not None:
         print(f"error: {plan_failure}", file=sys.stderr)
@@ -568,13 +579,14 @@ def _run_normalize_tokens(args: argparse.Namespace) -> None:
             )
             destination = args.output
     except (FileNotFoundError, ValueError, TokenJsonlError) as exc:
-        failure = str(exc)
+        failure = _failure_text(exc, with_type=False)
         failure_exc = exc
     except Exception as exc:                                  # noqa: BLE001
-        # Anything else — a backend RuntimeError, an OSError mid-write — is
-        # still a failed run. Leaving the previous manifest in place would let
-        # it claim ok=true for work that never finished.
-        failure = f"{type(exc).__name__}: {exc}"
+        # Anything else — a backend RuntimeError, an OSError mid-write, a
+        # provider's authentication error — is still a failed run. Leaving
+        # the previous manifest in place would let it claim ok=true for work
+        # that never finished.
+        failure = _failure_text(exc)
         failure_exc = exc
     except BaseException as exc:                              # Ctrl-C, SystemExit
         reason = f"{type(exc).__name__}: {exc}" or type(exc).__name__
@@ -618,6 +630,43 @@ def _run_normalize_tokens(args: argparse.Namespace) -> None:
           + (f", {n_empty} file(s) had no records" if n_empty else ""))
 
 
+def _raised_outside_mlnorm(exc: BaseException) -> bool:
+    """Whether *exc* was raised by code outside mlnorm (an SDK, an HTTP client)."""
+    tb = exc.__traceback__
+    if tb is None:
+        return True
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    module = tb.tb_frame.f_globals.get("__name__") or ""
+    return not (module == "mlnorm" or module.startswith("mlnorm."))
+
+
+def _failure_text(exc: BaseException, *, with_type: bool = True) -> str:
+    """
+    A failed run's exception as stderr and the manifest's ``reason`` show it.
+
+    mlnorm builds its own messages, so an exception raised in mlnorm's code
+    keeps its message. One raised elsewhere — the provider SDK or its HTTP
+    client, re-raised unchanged by the backend — is named by type and HTTP
+    status only, as the LLM trace records it: its text is not ours and may
+    quote a credential (an authentication error can echo the key it
+    rejected). An OS error adds the system's description of its ``errno``,
+    looked up here: its ``strerror`` is whatever the raiser set.
+    """
+    if not _raised_outside_mlnorm(exc):
+        return f"{type(exc).__name__}: {exc}" if with_type else str(exc)
+    cls = type(exc)
+    name = (cls.__qualname__ if cls.__module__ == "builtins"
+            else f"{cls.__module__}.{cls.__qualname__}")
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        name += f", HTTP {status}"
+    if isinstance(exc, OSError) and type(exc.errno) is int:
+        name += f": {os.strerror(exc.errno)}"
+    return (f"{name} (raised outside mlnorm; its message is not shown, since "
+            f"it may quote a credential)")
+
+
 def _safe_write_manifest(
     args, nz, reports, *, ok: bool, reason: Optional[str] = None,
     trace_info: Optional[dict] = None,
@@ -651,7 +700,8 @@ def _write_manifest(
 
     The backend config is snapshotted by content, not referenced by path. The
     wrapper script builds its config in a temp file and deletes it on exit, so
-    a recorded path alone describes a file that no longer exists.
+    a recorded path alone describes a file that no longer exists. Credentials
+    are left out of that snapshot (see :func:`_manifest_backend_config`).
     """
     if not getattr(args, "manifest", None):
         return
@@ -689,7 +739,7 @@ def _write_manifest(
     }
     resolved.update(_resolved_profile(nz, args.lang))
     resolved["token_abstention"] = _token_abstention(nz)
-    resolved["backend_config"] = _backend_config_snapshot(
+    resolved["backend_config"] = _manifest_backend_config(
         getattr(args, "backend_config", None)
     )
 
@@ -804,13 +854,179 @@ def _resolved_profile(nz, lang: Optional[str]) -> dict:
     return out
 
 
+#: Backend config fields that hold a credential value. Neither the value nor
+#: the file's checksum is recorded, at any depth: a cascade stage carries its
+#: own backend's settings, an LLM key among them.
+_CREDENTIAL_KEYS = frozenset({"api_key"})
+
+#: URL fields recorded without user info, query and fragment, which can carry
+#: a credential — as the LLM trace records the endpoint.
+_URL_KEYS = frozenset({"endpoint"})
+
+_REDACTION_NOTE = ("credential values are not recorded: api_key is left out, "
+                   "and an endpoint keeps only scheme, host and path")
+
+# Why a parsed config's checksum is not recorded. A checksum fingerprints the
+# whole file, so it is recorded only when the recorded content accounts for
+# all of it: nothing redacted, no value hidden from the parse, no comment.
+_WITHHELD_CREDENTIAL = "the file holds a credential"
+_WITHHELD_HIDDEN = ("a value in the file is replaced by a duplicate key or a "
+                    "merge, so the recorded content does not show it")
+_WITHHELD_COMMENT = ("the file has a '#' (a comment), which is not recorded "
+                     "and cannot be checked for credentials")
+
+
+def _url_without_credentials(url: str) -> str:
+    """*url* without user info, query and fragment; unchanged if it has none."""
+    from urllib.parse import urlsplit, urlunsplit
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "<unparseable endpoint>"
+    if "@" not in parts.netloc and not parts.query and not parts.fragment:
+        return url
+    host = parts.netloc.rsplit("@", 1)[-1]
+    return urlunsplit((parts.scheme, host, parts.path, "", ""))
+
+
+def _redact_credentials(value, where: str = ""):
+    """
+    A copy of *value* without its credential values, and the fields changed.
+
+    Field names are dotted paths with list indexes (``stages[1].api_key``).
+    A credential field set to null or an empty string holds no credential and
+    is kept.
+    """
+    if isinstance(value, dict):
+        out: dict = {}
+        removed: list[str] = []
+        for key, item in value.items():
+            name = f"{where}.{key}" if where else str(key)
+            if key in _CREDENTIAL_KEYS and item not in (None, ""):
+                removed.append(name)
+                continue
+            if key in _URL_KEYS and isinstance(item, str):
+                clean = _url_without_credentials(item)
+                if clean != item:
+                    out[key] = clean
+                    removed.append(name)
+                    continue
+            out[key], inner = _redact_credentials(item, name)
+            removed.extend(inner)
+        return out, removed
+    if isinstance(value, list):
+        items, removed = [], []
+        for i, item in enumerate(value):
+            copy, inner = _redact_credentials(item, f"{where}[{i}]")
+            items.append(copy)
+            removed.extend(inner)
+        return items, removed
+    return value, []
+
+
+def _load_yaml_accounting(text: str):
+    """
+    Parse *text* as ``yaml.safe_load`` does, and say whether the result
+    leaves out a value written in the file.
+
+    A later duplicate key, or an explicit key over a merged one (``<<``),
+    replaces a value that the file still holds — ``api_key: <key>`` followed
+    by ``api_key: null`` parses as null. Seen per mapping, after merges are
+    flattened: fewer keys than written pairs means a value was replaced.
+    """
+    import yaml
+
+    class _AccountingLoader(yaml.SafeLoader):
+        replaced = False
+
+        def construct_mapping(self, node, deep=False):
+            mapping = super().construct_mapping(node, deep=deep)
+            if len(mapping) < len(node.value):        # flattened pairs
+                self.replaced = True
+            return mapping
+
+    loader = _AccountingLoader(text)
+    try:
+        return loader.get_single_data(), loader.replaced
+    finally:
+        loader.dispose()
+
+
+def _manifest_backend_config(path: Optional[str]) -> Optional[dict]:
+    """
+    The backend config as a manifest or trace header records it.
+
+    By content as well as by path: a wrapper script builds its config in a
+    temp file and deletes it on exit. Credential values are left out of the
+    content (``api_key``; an endpoint's user info, query and fragment) and the
+    fields listed under ``redacted``.
+
+    The file's ``checksum`` is recorded only when the recorded content
+    accounts for the whole file — nothing redacted, no value replaced by a
+    duplicate key or a merge, no comment — since a digest of a file holding
+    a key, even an overridden or commented-out one, lets anyone confirm a
+    guessed key. Otherwise ``checksum_withheld`` says why. A file that cannot
+    be read or parsed is recorded by path and a short error only: never by
+    its text, never with a checksum.
+
+    Separate from :func:`_backend_config_snapshot`, the checkpoint identity's
+    input, so nothing recorded here changes what a resume compares.
+    """
+    if not path:
+        return None
+    from mlnorm.cli.normalizer_config import yaml_error_position
+    snapshot: dict = {"path": path}
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError as exc:
+        snapshot["error"] = f"cannot be read: {exc.strerror or type(exc).__name__}"
+        return snapshot
+    try:
+        import yaml
+    except ImportError:
+        snapshot["error"] = "PyYAML is not installed; the content is not recorded"
+        return snapshot
+    try:
+        text = raw.decode("utf-8")
+        content, replaced = _load_yaml_accounting(text)
+    except UnicodeDecodeError:
+        snapshot["error"] = "not UTF-8 text"
+        return snapshot
+    except yaml.YAMLError as exc:
+        snapshot["error"] = f"not valid YAML{yaml_error_position(exc)}"
+        return snapshot
+    if content is not None and not isinstance(content, dict):
+        # The run only accepts a mapping; anything else may be a bare key.
+        snapshot["error"] = "the YAML root is not a mapping; the content is not recorded"
+        return snapshot
+    content, removed = _redact_credentials(content)
+    withheld = [reason for reason, applies in (
+        (_WITHHELD_CREDENTIAL, bool(removed)),
+        (_WITHHELD_HIDDEN, replaced),
+        (_WITHHELD_COMMENT, "#" in text),
+    ) if applies]
+    if not withheld:
+        snapshot["checksum"] = f"sha256:{hashlib.sha256(raw).hexdigest()}"
+    snapshot["content"] = content
+    if removed:
+        snapshot["redacted"] = {"fields": removed, "note": _REDACTION_NOTE}
+    if withheld:
+        snapshot["checksum_withheld"] = "; ".join(withheld)
+    return snapshot
+
+
 def _backend_config_snapshot(path: Optional[str]) -> Optional[dict]:
     """
-    Record the backend config by content as well as by path.
+    The backend config file as the checkpoint identity reads it.
 
-    A path is not a record when the file is a temp file that its creator
-    deletes on exit. The parsed mapping is stored alongside a checksum so a
-    later run can be compared byte-for-byte.
+    Input to :func:`mlnorm.checkpoint.backend_identity` only, kept exactly as
+    it was so existing checkpoints still match: for a backend without a
+    resolved config object, the identity is the parsed content minus the
+    operational keys (credentials among them). Never written to a manifest
+    or a trace — :func:`_manifest_backend_config` is the record. The CLI
+    builds the normalizer from this file first, which needs PyYAML, so the
+    ``content_text`` fallback is not reached from ``normalize-tokens``.
     """
     if not path:
         return None

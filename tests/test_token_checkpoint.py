@@ -373,6 +373,59 @@ def test_cli_resume_across_the_mode_default_change(files, monkeypatch, capsys,
         assert rows == expected_rows()
 
 
+def test_cli_inline_key_stays_out_of_records_and_out_of_the_binding(files, monkeypatch, capsys):
+    """T14: the manifest's redaction is not part of what a resume compares.
+
+    A rotated inline key resumes (credentials are operational); a changed
+    model is refused before inference; neither key reaches a checkpoint or a
+    manifest.
+    """
+    import mlnorm.backends.llm.backend as backend_module
+    made = []
+
+    def factory(*a, **k):
+        made.append(Fake(fail={SIDS[5]}) if not made else Fake())
+        return made[-1]
+    monkeypatch.setattr(backend_module, "make_provider", factory)
+    keys = ["sk-test-FIRST-KEY-NOT-TO-BE-RECORDED", "sk-test-SECOND-KEY-NOT-TO-BE-RECORDED"]
+
+    def config(name, key, model="gpt-x"):
+        path = files["tmp"] / name
+        cfg = {"provider": "openai", "model": model, "endpoint": _ENDPOINT, "api_key": key,
+               "context_window_tokens": 32768, "max_output_tokens": 8192,
+               "cache": "none", "on_reject": "copy", "batch_sentences": 1}
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        return str(path)
+    base = ["normalize-tokens", "--lang", "en", "--backend", "llm",
+            "--input", str(files["src"]), "--output", str(files["out"]),
+            "--require-ids", "--protect-tokens", "--batch-sentences", "2"]
+    t = files["tmp"]
+
+    assert _cli(base + ["--backend-config", config("a.yaml", keys[0]),
+                        "--checkpoint", str(t / "c1.jsonl"), "--manifest", str(t / "m1.json")]) == 1
+    assert len(read_checkpoint(str(t / "c1.jsonl"), {}, partial=True).records) == 4
+
+    capsys.readouterr()
+    assert _cli(base + ["--backend-config", config("b.yaml", keys[1], model="other-model"),
+                        "--checkpoint", str(t / "c2.jsonl"),
+                        "--resume-checkpoint", str(t / "c1.jsonl")]) == 1
+    assert "incompatible" in capsys.readouterr().err
+    assert all(not f.sids for f in made[1:]) and not (t / "c2.jsonl").exists()
+
+    assert _cli(base + ["--backend-config", config("c.yaml", keys[1]),
+                        "--checkpoint", str(t / "c3.jsonl"),
+                        "--resume-checkpoint", str(t / "c1.jsonl"),
+                        "--manifest", str(t / "m3.json")]) == 0
+    assert made[-1].sids == SIDS[4:]
+    assert [json.loads(l) for l in files["out"].read_text().splitlines()] == expected_rows()
+    manifest = json.loads((t / "m3.json").read_text(encoding="utf-8"))
+    assert manifest["totals"]["restored_records"] == 4
+    assert manifest["command"]["resolved"]["backend_config"]["redacted"]["fields"] == ["api_key"]
+    for name in ("c1.jsonl", "c3.jsonl", "m1.json", "m3.json"):
+        text = (t / name).read_text(encoding="utf-8")
+        assert not any(key in text for key in keys), name
+
+
 @pytest.mark.parametrize("cfg, needs", [
     ({"provider": "openai", "model": "gpt-x"}, "context_window_tokens"),
     ({"model": "gpt-x", "context_window_tokens": 32768, "max_output_tokens": 8192},
