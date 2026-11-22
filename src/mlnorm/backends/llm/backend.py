@@ -1,9 +1,10 @@
 """
-LLM Backend — string-level normalization engine (SS6 of PLUGGABLE_BACKENDS_PLAN.md).
+LLM Backend (SS6 of PLUGGABLE_BACKENDS_PLAN.md).
 
-Official mode is string-level: the model rewrites the whole sentence,
-bypassing per-token reconstruction.  A secondary token-level mode is
-retained for strict word-level ERR comparability.
+The default mode is token-level: the model answers each slot of a fixed
+token list by address, under a strict contract. String mode (chosen
+explicitly) has the model rewrite the whole sentence, bypassing per-token
+reconstruction.
 
 See LLM_BACKEND_SPEC.md for the full 20-section specification.
 """
@@ -119,6 +120,12 @@ class TokenBudgetError(BackendContractError):
 
 class TokenBudgetConfigError(ValueError):
     """Token mode cannot budget its requests: the model's limits are unknown."""
+
+
+#: Providers that report the model's limits themselves (``model_limits()``:
+#: the huggingface provider reads the loaded model's config). Every other
+#: provider takes them from the LLM config only.
+_PROVIDERS_REPORTING_LIMITS = frozenset({"huggingface"})
 
 
 class TokenStructuredOutputError(ValueError):
@@ -252,12 +259,18 @@ class LlmBackend(Backend):
     """
     LLM-based normalization backend (SS6 of PLUGGABLE_BACKENDS_PLAN.md).
 
-    Official mode is string-level: the model rewrites the whole sentence.
-    Guards (edit/length sanity, passthrough enforcement, abstention)
-    validate output and fall back to a deterministic baseline on rejection.
+    The configuration must name ``provider`` and ``model``. The default mode
+    is ``token``: each slot of a fixed token list is answered by address, and
+    under the strict contract a slot the model did not answer fails the run
+    rather than becoming a copy. Token mode needs the model's limits
+    (``context_window_tokens``, ``max_output_tokens``) unless the provider
+    reports them (``huggingface``); :meth:`check_requirements` refuses a
+    configuration without them before any input is read.
 
-    Every sentence always yields a valid normalized string -- either the
-    (validated) LLM output or a deterministic fallback (copy / MFR / UFAL).
+    ``mode="string"`` (chosen explicitly) rewrites whole sentences; guards
+    (edit/length sanity, passthrough enforcement, abstention) validate the
+    output and fall back to a deterministic baseline (copy / MFR / UFAL,
+    ``on_reject``) on rejection.
     """
 
     name = "llm"
@@ -274,6 +287,9 @@ class LlmBackend(Backend):
                 f"Unknown LLM config key(s): {sorted(unknown)}. "
                 f"Valid keys: {sorted(LlmConfig.__dataclass_fields__)}."
             )
+        # LlmConfig refuses a configuration without provider and model, so
+        # Normalizer, the CLI's --backend-config, cascade stages, direct
+        # construction and LlmConfig users all meet the same rule.
         self.cfg = LlmConfig(**cfg)
 
         # Validate config values (enums, ranges, unimplemented features)
@@ -380,6 +396,14 @@ class LlmBackend(Backend):
                 f"token mode: it compares a prediction with a copy score, and "
                 f"this backend reports none. Remove --abstain-margin.")
         if value is not None:
+            if self._provider is None and self._unconfigured_token_limits():
+                # No request with a target can run under this config:
+                # _predict_token_mode() refuses it (missing limits) before a
+                # client is built or a credential read, and input with
+                # nothing to predict needs neither limits nor scores. Building
+                # the provider here to ask about logprobs would read the
+                # credential first.
+                return replace(options, abstain_below=value)
             provider = self._get_provider()
             if self.cfg.scoring != "logprobs" or not provider.supports_logprobs:
                 raise TokenAbstentionError(
@@ -400,8 +424,26 @@ class LlmBackend(Backend):
         """
         return self._last_fidelity
 
-    def check_requirements(self) -> None:
-        """Verify the configured provider's SDK is importable."""
+    def check_requirements(self, *, force_token_mode: bool = False) -> None:
+        """
+        Verify, before any input is read, what the run will need.
+
+        * The configured provider's SDK is importable.
+        * Token mode — ``mode: token``, or *force_token_mode* for callers that
+          always use the token protocol (``normalize_tokens``, the
+          ``normalize-tokens`` CLI) whatever the config's ``mode`` — needs
+          the model's limits. A provider that cannot report them (every one
+          but ``huggingface``, whose limits are read from the model once it
+          is loaded) must have both in the config; nothing is built or sent
+          to find out.
+        * String mode only: the ``on_reject`` fallback backend's own
+          requirements. Token mode never uses that fallback.
+
+        Raises:
+            ImportError: A missing SDK, with the ``pip install`` command.
+            TokenBudgetConfigError: Token mode without the model's limits.
+        """
+        token_mode = self.cfg.mode == "token" or force_token_mode
         provider = self.cfg.provider
         if provider in ("openai", "local"):
             try:
@@ -429,8 +471,11 @@ class LlmBackend(Backend):
                     "The HuggingFace provider requires torch and transformers. "
                     "Install them with: pip install mlnorm[llm-huggingface]"
                 ) from exc
-        # The fallback backend (on_reject) has its own requirements.
-        if self.cfg.on_reject != "copy":
+        if token_mode:
+            self._require_configured_token_limits()
+        # The fallback backend (on_reject) has its own requirements; only
+        # string mode ever calls it.
+        elif self.cfg.on_reject != "copy":
             fb = self._get_fallback_backend()
             if fb is not None:
                 fb.check_requirements()
@@ -733,7 +778,7 @@ class LlmBackend(Backend):
         return 0.5
 
     # ------------------------------------------------------------------
-    # String-level prediction (SS2, official mode)
+    # String-level prediction (SS2, mode="string")
     # ------------------------------------------------------------------
 
     def predict_text(
@@ -775,7 +820,7 @@ class LlmBackend(Backend):
         context: Optional[Context] = None,
     ) -> list[str]:
         """
-        Official string-level prediction (SS2 of LLM_BACKEND_SPEC.md).
+        String-level prediction, ``mode="string"`` (SS2 of LLM_BACKEND_SPEC.md).
 
         Dispatches to sequential (one API call per sentence) or batched
         (multiple sentences per API call) based on ``batch_sentences``.
@@ -985,7 +1030,7 @@ class LlmBackend(Backend):
             return input_text
 
     # ------------------------------------------------------------------
-    # Token-level prediction (SS7, secondary mode / bridge)
+    # Token-level prediction (SS7: token mode, the default; string-mode bridge)
     # ------------------------------------------------------------------
 
     def predict(
@@ -998,12 +1043,13 @@ class LlmBackend(Backend):
         """
         Token-level prediction interface.
 
-        In string mode (official): calls ``predict_string()`` then bridges
-        to token-level predictions via simple word alignment (SS5).
+        In token mode (the default, or ``force_token_mode``): sends the
+        sentences' target slots, by address, as a JSON request and accepts a
+        response only if it answers exactly those addresses (see
+        ``_predict_token_mode``).
 
-        In token mode (secondary): sends the sentences' target slots, by
-        address, as a JSON request and accepts a response only if it answers
-        exactly those addresses (see ``_predict_token_mode``).
+        In string mode (``mode="string"``): calls ``predict_string()`` then
+        bridges to token-level predictions via simple word alignment (SS5).
 
         Note:
             In string mode this path loses the model's own spacing, because
@@ -1105,6 +1151,9 @@ class LlmBackend(Backend):
 
         active = [u for u in units if u.targets]
         if active:
+            # Limits no provider will report are checked before the client is
+            # built or its credential read (the check_requirements() rule).
+            self._require_configured_token_limits()
             provider = self._get_provider()
             if (
                 self.cfg.structured_output == "json_schema"
@@ -1472,22 +1521,49 @@ class LlmBackend(Backend):
             self.cfg.max_output_tokens, reported.max_output_tokens,
             "max_output_tokens",
         )
-        missing = [
+        missing = self._missing_token_limits(window, output)
+        if missing:
+            raise self._token_budget_error(missing)
+        return _TokenBudget(window, min(output, window), "; ".join(sources))
+
+    @staticmethod
+    def _missing_token_limits(window: Optional[int],
+                              output: Optional[int]) -> list[str]:
+        """The token-mode limits still unknown (shared by preflight and predict)."""
+        return [
             name for name, value in (
                 ("context_window_tokens", window), ("max_output_tokens", output),
             ) if value is None
         ]
+
+    def _require_configured_token_limits(self) -> None:
+        """
+        Token mode with a provider that cannot report the model's limits
+        (every one but ``huggingface``): both must be in the config. Checked
+        from the config alone — no client is built and no credential read.
+        """
+        missing = self._unconfigured_token_limits()
         if missing:
-            raise TokenBudgetConfigError(
-                f"llm token mode needs the limits of model {self.cfg.model!r} "
-                f"(provider {self.cfg.provider!r}) to budget its requests, but "
-                f"{' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} "
-                f"not known. Set {'it' if len(missing) == 1 else 'them'} in the "
-                f"LLM config from the model's documentation or provider metadata "
-                f"(see configs/llm_token_budget.example.yaml); no limit is "
-                f"assumed."
-            )
-        return _TokenBudget(window, min(output, window), "; ".join(sources))
+            raise self._token_budget_error(missing)
+
+    def _unconfigured_token_limits(self) -> list[str]:
+        """The limits this config must give and does not (none for huggingface)."""
+        if self.cfg.provider in _PROVIDERS_REPORTING_LIMITS:
+            return []
+        return self._missing_token_limits(
+            self.cfg.context_window_tokens, self.cfg.max_output_tokens,
+        )
+
+    def _token_budget_error(self, missing: list[str]) -> TokenBudgetConfigError:
+        return TokenBudgetConfigError(
+            f"llm token mode needs the limits of model {self.cfg.model!r} "
+            f"(provider {self.cfg.provider!r}) to budget its requests, but "
+            f"{' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} "
+            f"not known. Set {'it' if len(missing) == 1 else 'them'} in the "
+            f"LLM config from the model's documentation or provider metadata "
+            f"(see configs/llm_token_budget.example.yaml); no limit is "
+            f"assumed."
+        )
 
     def _count_prompt(self, provider, system: str, user: str) -> TokenCount:
         overhead = self.cfg.prompt_overhead_tokens

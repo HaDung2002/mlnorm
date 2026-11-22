@@ -18,7 +18,11 @@ Example configuration::
             "stages": [
                 {"name": "mfr",  "min_confidence": 0.95},
                 {"name": "ufal", "min_confidence": -1.0},
-                {"name": "llm", "mode": "token"},  # final backstop -- no threshold
+                # final backstop -- no threshold. An LLM stage names its
+                # provider and model and, unless the provider reports them
+                # (huggingface), the model's token limits.
+                {"name": "llm", "provider": "openai", "model": "<model id>",
+                 "context_window_tokens": 128000, "max_output_tokens": 16384},
             ]
         },
     )
@@ -53,9 +57,9 @@ Recommended ``min_confidence`` ranges:
 - **UFAL**: -2.0 to -0.5 (log-prob; use a negative threshold)
 - **LLM**: 0.6–0.9 (sigmoid-transformed; 0.5 = no logprobs available)
 
-Note: LLM defaults to ``mode="string"`` (sentence-level), which is
-incompatible with cascade (requires ``granularity="token"``). Set
-``mode="token"`` in the stage config when using LLM in a cascade.
+Note: a cascade requires token-granularity stages. The LLM backend is
+token-level by default; a stage configured with ``mode="string"``
+(sentence-level) is refused.
 """
 
 from __future__ import annotations

@@ -43,7 +43,7 @@ class Fake(LlmProvider):
 
 
 def nz_with(fake, **cfg):
-    nz = Normalizer(lang="en", backend="llm", backend_config={
+    nz = Normalizer(lang="en", backend="llm", backend_config={"provider": "local", "model": "Qwen2.5-72B-Instruct",
         "endpoint": _ENDPOINT, "context_window_tokens": 32768, "max_output_tokens": 8192,
         "cache": "none", "on_reject": "copy", "batch_sentences": 1, **cfg})
     nz._ensure_backend()._provider = fake
@@ -296,6 +296,107 @@ def test_cli_requires_single_file_and_new_checkpoint(files, tmp_path, capsys):
         with pytest.raises(SystemExit) as exc:
             main(base + extra)
         assert exc.value.code == 2
+    assert not files["out"].exists()
+
+
+# ---------------------------------------------------------------------------
+# The LLM mode default moved from string to token. normalize-tokens always
+# uses the token protocol, but the checkpoint identity records the configured
+# mode: a checkpoint written under the old default (identical to an explicit
+# "mode: string") does not resume from a config that leaves mode out.
+# ---------------------------------------------------------------------------
+
+def _llm_config(path, mode=None):
+    cfg = {"provider": "openai", "model": "gpt-x", "endpoint": _ENDPOINT,
+           "context_window_tokens": 32768, "max_output_tokens": 8192,
+           "cache": "none", "on_reject": "copy", "batch_sentences": 1}
+    if mode is not None:
+        cfg["mode"] = mode
+    path.write_text(json.dumps(cfg), encoding="utf-8")     # JSON is YAML
+    return str(path)
+
+
+def _cli(argv):
+    from mlnorm.cli import main
+    try:
+        main(argv)
+    except SystemExit as exc:
+        return exc.code
+    return 0
+
+
+@pytest.mark.parametrize("first_mode, resume_mode, resumes", [
+    ("string", None, False),     # old default vs. the new one
+    ("token", "token", True),    # control: only the mode differed above
+], ids=["string-then-default", "token-then-token"])
+def test_cli_resume_across_the_mode_default_change(files, monkeypatch, capsys,
+                                                   first_mode, resume_mode, resumes):
+    import mlnorm.backends.llm.backend as backend_module
+    fakes = [Fake(fail={SIDS[5]}), Fake(), Fake()]
+    made = []
+    monkeypatch.setattr(backend_module, "make_provider",
+                        lambda *a, **k: made.append(fakes[len(made)]) or made[-1])
+    base = ["normalize-tokens", "--lang", "en", "--backend", "llm",
+            "--input", str(files["src"]), "--output", str(files["out"]),
+            "--require-ids", "--protect-tokens", "--batch-sentences", "2"]
+    c1, c2 = files["tmp"] / "c1.jsonl", files["tmp"] / "c2.jsonl"
+
+    first = _llm_config(files["tmp"] / "first.yaml", first_mode)
+    assert _cli(base + ["--backend-config", first, "--checkpoint", str(c1)]) == 1
+    header = json.loads(c1.read_bytes().split(b"\n")[0])
+    assert header["binding"]["identity"]["backend"]["config"]["mode"] == first_mode
+    committed = len(read_checkpoint(str(c1), {}, partial=True).records)
+    assert committed == 4
+
+    files["out"].write_text("old run\n", encoding="utf-8")   # an earlier output
+    second = _llm_config(files["tmp"] / "second.yaml", resume_mode)
+    code = _cli(base + ["--backend-config", second, "--checkpoint", str(c2),
+                        "--resume-checkpoint", str(c1)])
+    if resumes:
+        assert code == 0
+        assert fakes[1].sids == SIDS[committed:]           # committed part restored
+        rows = [json.loads(l) for l in files["out"].read_text().splitlines()]
+        assert rows == expected_rows()
+    else:
+        assert code == 1
+        assert "incompatible" in capsys.readouterr().err
+        assert len(made) == 1 or fakes[1].sids == []        # nothing was asked
+        assert files["out"].read_text(encoding="utf-8") == "old run\n"
+        assert not c2.exists()
+        # The upgrade path: name the mode the checkpoint recorded. The run
+        # used the token protocol either way, so it resumes and completes.
+        explicit = _llm_config(files["tmp"] / "explicit.yaml", first_mode)
+        assert _cli(base + ["--backend-config", explicit, "--checkpoint", str(c2),
+                            "--resume-checkpoint", str(c1)]) == 0
+        assert made[-1].sids == SIDS[committed:]
+        rows = [json.loads(l) for l in files["out"].read_text().splitlines()]
+        assert rows == expected_rows()
+
+
+@pytest.mark.parametrize("cfg, needs", [
+    ({"provider": "openai", "model": "gpt-x"}, "context_window_tokens"),
+    ({"model": "gpt-x", "context_window_tokens": 32768, "max_output_tokens": 8192},
+     "provider"),
+    ({"provider": "openai", "model": "gpt-x", "mode": "string"},   # forced to token
+     "max_output_tokens"),
+], ids=["no-limits", "no-provider", "string-config-no-limits"])
+def test_cli_refuses_an_unusable_llm_config_before_reading_input(
+        files, monkeypatch, capsys, cfg, needs):
+    import mlnorm.backends.llm.backend as backend_module
+    import mlnorm.runners as runners
+    monkeypatch.setattr(backend_module, "make_provider",
+                        lambda *a, **k: pytest.fail("a provider client was built"))
+    monkeypatch.setattr(runners, "normalize_tokens_file",
+                        lambda *a, **k: pytest.fail("the input was read"))
+    path = files["tmp"] / "llm.yaml"
+    path.write_text(json.dumps({"endpoint": _ENDPOINT, "cache": "none",
+                                "on_reject": "copy", **cfg}), encoding="utf-8")
+    code = _cli(["normalize-tokens", "--lang", "en", "--backend", "llm",
+                 "--backend-config", str(path), "--input", str(files["src"]),
+                 "--output", str(files["out"])])
+    err = capsys.readouterr().err
+    assert code == 2
+    assert needs in err and "Traceback" not in err
     assert not files["out"].exists()
 
 

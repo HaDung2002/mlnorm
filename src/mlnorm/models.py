@@ -145,8 +145,8 @@ class TextPrediction:
     """
     Prediction result for one whole sentence from a string-level backend.
 
-    String-level backends (e.g. the LLM backend in its official
-    ``mode="string"``) rewrite a sentence as free text: they may reorder
+    String-level backends (e.g. the LLM backend with ``mode="string"``,
+    chosen explicitly) rewrite a sentence as free text: they may reorder
     words, change spacing, and re-punctuate.  ``text`` is therefore the
     **authoritative** output — it must be handed to the caller verbatim
     rather than rebuilt from ``derived_tokens``.

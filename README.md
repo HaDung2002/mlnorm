@@ -60,6 +60,8 @@ The core package depends only on `huggingface_hub` and runs the MFR and Cascade 
 
 **Upgrading code that relied on the old UFAL default.** Earlier versions used the UFAL backend when none was named. Name it now: `Normalizer("en")` becomes `Normalizer("en", backend="ufal")`, and CLI commands such as `mlnorm normalize --lang en --input posts.txt` gain `--backend ufal`.
 
+**Upgrading LLM configurations.** The LLM backend now needs `provider` and `model` in its configuration and runs in token mode unless `mode: string` is set, so its limits (`context_window_tokens`, `max_output_tokens`) are required too, except with the `huggingface` provider. A `normalize-tokens` checkpoint written with a configuration that left out `mode` recorded `mode: string` and does not resume under the new default; add `mode: string` to that configuration to resume it (`normalize-tokens` uses the token protocol either way), or start a new run with a new checkpoint path.
+
 ## Quick start (offline)
 
 This example uses the MFR backend, which normalizes by dictionary lookup. It needs no network access, model or extra: build a small dictionary from MultiLexNorm-format data — one `raw<TAB>normalized` pair per line, a blank line between sentences — and normalize with it.
@@ -103,7 +105,7 @@ mlnorm normalize --lang en --backend mfr --backend-config mfr.yaml --input posts
 
 - **MFR** (core). Most-frequent-replacement lookup in a normalization dictionary (`*.normdict.json`), set with `normdict_paths` or `normdict_dir`. An explicitly configured path always takes precedence over a downloaded resource. Build dictionaries with `mlnorm dict-build` and check them with `mlnorm dict-verify --strict`.
 - **UFAL** (`ufal` extra). ByT5 checkpoints listed under [Language profiles](#language-profiles), with their verification status, at pinned revisions, downloaded from the Hugging Face Hub on first use and cached. To run offline, fetch them first, e.g. `mlnorm download --backend ufal --lang en`.
-- **LLM** (`llm` extra). OpenAI-compatible chat APIs, including local servers. The API key comes from the provider's environment variable (e.g. `OPENAI_API_KEY`) or an `api_key_file`; never commit a key. The CLI takes LLM settings through `--backend-config` (also needs the `yaml` extra).
+- **LLM** (`llm` extra). OpenAI-compatible chat APIs, including local servers. The configuration names `provider` and `model`. The default token mode answers each token slot by address and fails a run with unanswered slots rather than copying them; it needs the model's `context_window_tokens` and `max_output_tokens` (the `huggingface` provider reads them from the model), checked before any input is read. `mode: string` (whole-sentence rewrite) is opt-in. The API key comes from the provider's environment variable (e.g. `OPENAI_API_KEY`) or an `api_key_file`; never commit a key. The CLI takes LLM settings through `--backend-config` (also needs the `yaml` extra).
 - **Cascade** (core). Runs backends in order, e.g. a confident MFR lookup first and another backend for the rest.
 
 Network access for resources follows `MLNORM_NETWORK_POLICY`: `auto` (default) downloads on demand, `explicit` allows only explicit downloads such as `mlnorm download`, and `offline` never uses the network. `MLNORM_RESOURCES_DIR` sets where resources are stored (default: the Hugging Face cache); `mlnorm resources list` shows what is installed.

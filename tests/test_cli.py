@@ -374,6 +374,50 @@ class TestCommandPreflight:
             nz = build_normalizer(config, preflight=False)
         assert nz is not None
 
+    @staticmethod
+    def _llm_config(tmp_path, **cfg):
+        import json as _json
+        path = tmp_path / "llm.yaml"
+        path.write_text(_json.dumps({"endpoint": "http://localhost:9/v1",
+                                     "cache": "none", "on_reject": "copy", **cfg}),
+                        encoding="utf-8")
+        return str(path)
+
+    @pytest.mark.parametrize("cfg, needs", [
+        ({"model": "m", "context_window_tokens": 4096, "max_output_tokens": 512},
+         "provider"),
+        ({"provider": "openai", "model": "m"}, "context_window_tokens"),
+    ], ids=["no-provider", "no-limits"])
+    def test_normalize_reports_an_unusable_llm_config(self, tmp_path, capsys,
+                                                       cfg, needs):
+        argv = ["mlnorm", "normalize", "--lang", "en", "--backend", "llm",
+                "--backend-config", self._llm_config(tmp_path, **cfg),
+                "--input", str(tmp_path / "never-read.txt")]
+        with patch.object(sys, "argv", argv):
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert needs in err and "Traceback" not in err
+
+    def test_token_level_dataset_checks_token_mode_needs(self, tmp_path, capsys):
+        """--token-level goes through normalize_tokens(), so a ``mode: string``
+        config is checked for what token mode needs."""
+        data = tmp_path / "in"
+        data.mkdir()
+        (data / "a.conllu").write_text("# text = u\n1\tu\t_\t_\t_\t_\t_\t_\t_\t_\n\n",
+                                       encoding="utf-8")
+        cfg = self._llm_config(tmp_path, provider="openai", model="m", mode="string")
+        base = ["mlnorm", "normalize-dataset", "--lang", "en", "--backend", "llm",
+                "--backend-config", cfg, "--input-dir", str(data),
+                "--output-dir", str(tmp_path / "out"), "--file-format", "conllu"]
+        with patch.object(sys, "argv", base + ["--token-level"]):
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+        assert exc.value.code == 2
+        assert "context_window_tokens" in capsys.readouterr().err
+        assert not (tmp_path / "out").exists()
+
     def test_normalize_command_exits_cleanly(self, tmp_path, capsys):
         src = tmp_path / "in.txt"
         src.write_text("สวัสดี\n", encoding="utf-8")

@@ -44,14 +44,22 @@ class LlmConfig:
     """
     Configuration for the LLM backend (SS14 of LLM_BACKEND_SPEC.md).
 
-    Defaults favor the official string mode, reproducibility, and privacy
-    (``provider="local"``, ``on_reject="mfr"``).
+    The default mode is ``token``: the model answers each slot of a fixed
+    token list, and a run that cannot be answered in full fails (strict)
+    instead of being filled with copies. ``string`` (whole-sentence rewrite)
+    must be chosen explicitly.
+
+    ``provider`` and ``model`` are required: a configuration that does not
+    name both is refused here, so no implicit model is ever sent a request.
+    (They keep their place in the field order, after ``mode``, so that the
+    recorded form of a configuration — ``asdict()``, checkpoint identities —
+    is unchanged.)
     """
     # mode
-    mode: str = "string"                    # string (OFFICIAL) | token
-    # provider / model
-    provider: str = "local"                 # openai | anthropic | local | huggingface
-    model: str = "Qwen2.5-72B-Instruct"
+    mode: str = "token"                     # token (default) | string
+    # provider / model — required (see __post_init__)
+    provider: Optional[str] = None          # openai | anthropic | local | huggingface
+    model: Optional[str] = None
     endpoint: Optional[str] = "http://localhost:8000/v1"  # default for provider="local"
     api_key: Optional[str] = None           # direct API key (or use api_key_file)
     api_key_file: Optional[str] = None      # path to file containing the API key
@@ -143,6 +151,18 @@ class LlmConfig:
     # >1 = bounded thread pool (requires API provider, not recommended
     # for huggingface local GPU). SQLite cache uses WAL mode when >1.
     concurrency: int = 1
+
+    def __post_init__(self) -> None:
+        missing = [name for name in ("provider", "model")
+                   if not isinstance(getattr(self, name), str)
+                   or not getattr(self, name).strip()]
+        if missing:
+            raise ValueError(
+                f"LLM configuration needs {' and '.join(missing)} (e.g. "
+                f"provider: openai and model: <model id>), in backend_config "
+                f"or the --backend-config YAML; missing or empty: "
+                f"{', '.join(missing)}."
+            )
 
 
 def validate_config(cfg: LlmConfig) -> None:

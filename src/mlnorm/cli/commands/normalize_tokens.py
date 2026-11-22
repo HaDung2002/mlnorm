@@ -437,10 +437,15 @@ def _run_normalize_tokens(args: argparse.Namespace) -> None:
 
     config = load_normalizer_config(args)
     # Pre-tokenized input never runs a segmenter, so the preflight must not
-    # demand one (ja/th would otherwise be unrunnable here).
+    # demand one (ja/th would otherwise be unrunnable here). This command
+    # always uses the token-slot protocol, whatever the backend config's mode,
+    # so the preflight checks what that protocol needs (LLM: token limits).
+    # A configuration the run cannot use is reported here, before any input
+    # is read or anything written.
     try:
-        nz = build_normalizer(config, input_is_tokenized=True)
-    except ImportError as exc:
+        nz = build_normalizer(config, input_is_tokenized=True,
+                              force_token_mode=True)
+    except (ImportError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(2)
 

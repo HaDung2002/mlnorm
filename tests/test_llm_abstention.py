@@ -151,7 +151,7 @@ def test_response_without_logprobs_is_not_scored_as_0_5(server):
 
 
 def test_string_mode_is_untouched():
-    backend = LlmBackend(endpoint=ENDPOINT, cache="none", mode="string", abstain_below=0.9,
+    backend = LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", endpoint=ENDPOINT, cache="none", mode="string", abstain_below=0.9,
                          scoring="none")
     options = PredictOptions(abstain_below=None)
     assert backend.resolve_token_abstention(options) is options

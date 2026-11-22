@@ -116,7 +116,7 @@ def _only_for(sid, status, reason):
 
 
 def _nz(provider, **cfg):
-    config = {"cache": "none", "on_reject": "copy", "endpoint": _ENDPOINT, **_LIMITS}
+    config = {"provider": "local", "model": "Qwen2.5-72B-Instruct", "cache": "none", "on_reject": "copy", "endpoint": _ENDPOINT, **_LIMITS}
     config.update(cfg)
     nz = Normalizer(lang="en", backend="llm", backend_config=config)
     nz._ensure_backend()._provider = provider
@@ -543,7 +543,7 @@ class TestCompletionGate:
         pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[llm-huggingface]'")
         # Limits come from the model itself: no context_window_tokens set.
         model = _FakeModel(positions=_HF_POSITIONS)
-        nz = Normalizer(lang="en", backend="llm", backend_config={
+        nz = Normalizer(lang="en", backend="llm", backend_config={"model": "Qwen2.5-72B-Instruct",
             "provider": "huggingface", "cache": "none", "on_reject": "copy"})
         nz._ensure_backend()._provider = _hf_provider(model)
         out, _ = nz.normalize_tokens(_CORPUS, sentence_ids=_IDS)
@@ -556,7 +556,7 @@ class TestCompletionGate:
         # An answer far longer than the output estimate: generation hits
         # max_new_tokens before its EOS.
         model = _FakeModel(lexicon={"u": "you " * 300}, positions=_HF_POSITIONS)
-        nz = Normalizer(lang="en", backend="llm", backend_config={
+        nz = Normalizer(lang="en", backend="llm", backend_config={"model": "Qwen2.5-72B-Instruct",
             "provider": "huggingface", "cache": "none", "on_reject": "copy"})
         nz._ensure_backend()._provider = _hf_provider(model)
         with pytest.raises(IncompleteGenerationError, match="truncated"):
@@ -568,14 +568,14 @@ class TestCompletionGate:
 # ---------------------------------------------------------------------------
 
 def _key_args(system, user, max_tokens):
-    cfg = LlmBackend(endpoint=_ENDPOINT, **_LIMITS).cfg
+    cfg = LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", endpoint=_ENDPOINT, **_LIMITS).cfg
     return (cfg.provider, cfg.model, system, user, cfg.temperature, cfg.seed,
             max_tokens), {"endpoint": _ENDPOINT, "logprobs": False}
 
 
 def _request_format(n_targets):
     """The identity the backend keys an n-target request under."""
-    return LlmBackend(endpoint=_ENDPOINT, **_LIMITS)._response_format(n_targets)[1]
+    return LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", endpoint=_ENDPOINT, **_LIMITS)._response_format(n_targets)[1]
 
 
 def _probe(corpus=(("u", "."),)):
@@ -725,7 +725,7 @@ class TestCompletionCache:
                 Plain.calls += 1
                 return LlmResponse(text="hello there")   # no completion status
 
-        backend = LlmBackend(cache="sqlite", cache_path=path, on_reject="copy",
+        backend = LlmBackend(mode="string", provider="local", model="Qwen2.5-72B-Instruct", cache="sqlite", cache_path=path, on_reject="copy",
                              max_edit_ratio=None, max_len_ratio=None,
                              enforce_passthrough=False, endpoint=_ENDPOINT)
         backend._provider = Plain()
@@ -765,7 +765,7 @@ def _plan_numbers(corpus, **cfg):
 class TestBudget:
     def test_missing_limits_are_reported_before_any_request(self):
         fake = ReplyProvider()
-        nz = Normalizer(lang="en", backend="llm", backend_config={
+        nz = Normalizer(lang="en", backend="llm", backend_config={"provider": "local", "model": "Qwen2.5-72B-Instruct",
             "cache": "none", "on_reject": "copy", "endpoint": _ENDPOINT})
         nz._ensure_backend()._provider = fake
         with pytest.raises(TokenBudgetConfigError, match="context_window_tokens"):
@@ -774,7 +774,7 @@ class TestBudget:
 
     def test_passthrough_only_input_needs_no_limits_and_no_request(self):
         fake = ReplyProvider()
-        nz = Normalizer(lang="en", backend="llm", backend_config={
+        nz = Normalizer(lang="en", backend="llm", backend_config={"provider": "local", "model": "Qwen2.5-72B-Instruct",
             "cache": "none", "on_reject": "copy", "endpoint": _ENDPOINT})
         nz._ensure_backend()._provider = fake
         assert nz.normalize_tokens([[".", "!", ""]])[0] == [[".", "!", ""]]
@@ -786,8 +786,9 @@ class TestBudget:
                 return ModelLimits(32768, 4096, "provider metadata")
 
         fake = Reported()
-        nz = Normalizer(lang="en", backend="llm", backend_config={
-            "cache": "none", "on_reject": "copy", "endpoint": _ENDPOINT})
+        # Only huggingface reports limits; the others need them in the config.
+        nz = Normalizer(lang="en", backend="llm", backend_config={"provider": "huggingface", "model": "Qwen2.5-72B-Instruct",
+            "cache": "none", "on_reject": "copy"})
         nz._ensure_backend()._provider = fake
         assert nz.normalize_tokens([["u"]])[0] == [["you"]]
         assert fake.calls[0]["max_tokens"] <= 4096
@@ -857,7 +858,7 @@ class TestBudget:
     def test_prompt_bound_counts_system_rules_structure_and_overhead(self):
         fake_en, fake_sr = ReplyProvider(), ReplyProvider()
         _nz(fake_en).normalize_tokens([["u"]])
-        nz_sr = Normalizer(lang="sr", backend="llm", backend_config={
+        nz_sr = Normalizer(lang="sr", backend="llm", backend_config={"provider": "local", "model": "Qwen2.5-72B-Instruct",
             "cache": "none", "on_reject": "copy", "endpoint": _ENDPOINT, **_LIMITS})
         nz_sr._ensure_backend()._provider = fake_sr
         nz_sr.normalize_tokens([["u"]])
@@ -952,7 +953,7 @@ class TestBudget:
         # sentence with its reply, not for all nine.
         window = len(_token_slot_system_prompt("English", allow_deletion=False)) + 1500
         model = _FakeModel(positions=window)
-        nz = Normalizer(lang="en", backend="llm", backend_config={
+        nz = Normalizer(lang="en", backend="llm", backend_config={"model": "Qwen2.5-72B-Instruct",
             "provider": "huggingface", "cache": "none", "on_reject": "copy",
             "batch_sentences": 16})
         provider = _hf_provider(model)
@@ -963,6 +964,224 @@ class TestBudget:
         assert len(model.prompt_lengths) > 1     # the window forced regrouping
         for prompt, new in zip(model.prompt_lengths, model.max_new_tokens):
             assert prompt + new <= window
+
+
+# ---------------------------------------------------------------------------
+# D2. Preflight: unusable token-mode limits are refused before anything runs
+# ---------------------------------------------------------------------------
+
+def _no_client(monkeypatch):
+    """Fail the test if a provider client is built."""
+    from mlnorm.backends.llm import backend as backend_module
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("preflight built a provider client")
+    monkeypatch.setattr(backend_module, "make_provider", refuse)
+
+
+def _llm(**cfg):
+    config = {"provider": "openai", "model": "gpt-x", "endpoint": _ENDPOINT,
+              "cache": "none", "on_reject": "copy", **cfg}
+    return LlmBackend(**config)
+
+
+class TestBudgetPreflight:
+    @pytest.mark.parametrize("provider", ["openai", "local", "anthropic"])
+    @pytest.mark.parametrize("given, missing", [
+        ({}, "context_window_tokens and max_output_tokens are"),
+        ({"max_output_tokens": 8192}, "context_window_tokens is"),
+        ({"context_window_tokens": 32768}, "max_output_tokens is"),
+    ], ids=["both", "window", "output"])
+    def test_missing_limits_are_named_before_a_client_is_built(
+            self, monkeypatch, provider, given, missing):
+        import sys
+        import types
+        if provider == "anthropic":   # the SDK check passes; the limits do not
+            monkeypatch.setitem(sys.modules, "anthropic", types.ModuleType("anthropic"))
+        _no_client(monkeypatch)
+        backend = _llm(provider=provider, **given)       # mode: token by default
+        with pytest.raises(TokenBudgetConfigError, match=f"{missing} not known"):
+            backend.check_requirements()
+        assert backend._provider is None
+
+    def test_limits_in_the_config_pass(self, monkeypatch):
+        _no_client(monkeypatch)
+        _llm(**_LIMITS).check_requirements()
+
+    def test_string_config_forced_to_token_mode_is_checked(self, monkeypatch):
+        _no_client(monkeypatch)
+        backend = _llm(mode="string")
+        backend.check_requirements()                     # string mode: no limits
+        with pytest.raises(TokenBudgetConfigError, match="context_window_tokens"):
+            backend.check_requirements(force_token_mode=True)
+
+    def test_huggingface_preflight_loads_no_model(self, monkeypatch):
+        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[llm-huggingface]'")
+        pytest.importorskip("transformers", reason="needs transformers: pip install 'mlnorm[llm-huggingface]'")
+        _no_client(monkeypatch)
+        backend = _llm(provider="huggingface", endpoint=None)
+        backend.check_requirements(force_token_mode=True)   # limits come later
+        assert backend._provider is None
+
+    def test_token_mode_does_not_check_the_string_fallback(self, monkeypatch):
+        checked = []
+        fallback = SimpleNamespace(check_requirements=lambda: checked.append("fallback"))
+        token = _llm(on_reject="ufal", **_LIMITS)
+        monkeypatch.setattr(token, "_get_fallback_backend", lambda: fallback)
+        token.check_requirements()
+        token.check_requirements(force_token_mode=True)
+        assert checked == []
+        string = _llm(mode="string", on_reject="ufal")
+        monkeypatch.setattr(string, "_get_fallback_backend", lambda: fallback)
+        string.check_requirements()
+        assert checked == ["fallback"]
+
+    def test_normalizer_forwards_the_flag_to_the_llm(self, monkeypatch):
+        _no_client(monkeypatch)
+        nz = Normalizer(lang="en", backend="llm", backend_config={
+            "provider": "openai", "model": "gpt-x", "endpoint": _ENDPOINT,
+            "mode": "string", "cache": "none", "on_reject": "copy"})
+        nz.check_requirements(input_is_tokenized=True)
+        with pytest.raises(TokenBudgetConfigError, match="max_output_tokens"):
+            nz.check_requirements(input_is_tokenized=True, force_token_mode=True)
+
+    def test_backend_without_the_flag_keeps_its_plain_check(self):
+        calls = []
+
+        class PlainBackend:                 # e.g. a third-party plugin
+            def check_requirements(self):
+                calls.append("plain")
+
+        nz = Normalizer(lang="en", backend="mfr")
+        nz._backend = PlainBackend()
+        nz.check_requirements(input_is_tokenized=True, force_token_mode=True)
+        assert calls == ["plain"]
+
+    @pytest.mark.parametrize("signature, receives", [
+        ("positional-only", None), ("keyword", True), ("var-keyword", True),
+        ("var-keyword-named-like-the-flag", True),
+    ])
+    def test_flag_is_passed_only_where_it_can_be_a_keyword(self, signature, receives):
+        seen = []
+        if signature == "positional-only":
+            class Plugin:
+                def check_requirements(self, force_token_mode=None, /):
+                    seen.append(force_token_mode)
+        elif signature == "keyword":
+            class Plugin:
+                def check_requirements(self, *, force_token_mode=None):
+                    seen.append(force_token_mode)
+        elif signature == "var-keyword":
+            class Plugin:
+                def check_requirements(self, **kwargs):
+                    seen.append(kwargs.get("force_token_mode"))
+        else:
+            class Plugin:
+                def check_requirements(self, **force_token_mode):
+                    seen.append(force_token_mode.get("force_token_mode"))
+        nz = Normalizer(lang="en", backend="mfr")
+        nz._backend = Plugin()
+        nz.check_requirements(input_is_tokenized=True, force_token_mode=True)
+        assert seen == [receives]
+
+    @pytest.mark.parametrize("provider_built", [True, False],
+                             ids=["fake-provider", "no-client"])
+    def test_punctuation_only_input_with_abstain_below_needs_no_limits(
+            self, tmp_path, monkeypatch, provider_built):
+        # Nothing to predict: as before, no limits are needed, with or without
+        # abstention — whether a provider exists yet or would have to be built
+        # from a credential that is not there.
+        _no_client(monkeypatch)
+        nz = Normalizer(
+            lang="en", backend="llm", abstain_below=0.75,
+            backend_config={"provider": "openai", "model": "gpt-x",
+                            "endpoint": _ENDPOINT, "cache": "none",
+                            "on_reject": "copy",
+                            "api_key_file": str(tmp_path / "missing.key")})
+        fake = ReplyProvider()
+        fake.supports_logprobs = True            # abstention is usable with it
+        if provider_built:
+            nz._ensure_backend()._provider = fake
+        out, alignment = nz.normalize_tokens([[".", "!"]])
+        assert out == [[".", "!"]]
+        assert fake.requests == []
+        assert _sources(alignment) == [["passthrough", "passthrough"]]
+
+    @pytest.mark.parametrize("call", ["normalize", "normalize_batch",
+                                      "normalize_tokens", "abstain_below"])
+    def test_api_names_missing_limits_before_reading_the_credential(
+            self, tmp_path, monkeypatch, call):
+        # The key file does not exist: reading it first would report a
+        # FileNotFoundError instead of the configuration's real problem.
+        _no_client(monkeypatch)
+        nz = Normalizer(
+            lang="en", backend="llm",
+            abstain_below=0.5 if call == "abstain_below" else None,
+            backend_config={"provider": "openai", "model": "gpt-x",
+                            "endpoint": _ENDPOINT, "cache": "none",
+                            "on_reject": "copy",
+                            "api_key_file": str(tmp_path / "missing.key")})
+        run = {"normalize": lambda: nz.normalize("u r late"),
+               "normalize_batch": lambda: nz.normalize_batch(["u r late"]),
+               "normalize_tokens": lambda: nz.normalize_tokens([["u", "r"]]),
+               "abstain_below": lambda: nz.normalize_tokens([["u", "r"]])}[call]
+        with pytest.raises(TokenBudgetConfigError,
+                           match="context_window_tokens and max_output_tokens are"):
+            run()
+
+    def test_cascade_stage_is_checked_by_the_same_rule(self, monkeypatch):
+        _no_client(monkeypatch)
+        stage = {"name": "llm", "provider": "openai", "model": "gpt-x",
+                 "endpoint": _ENDPOINT, "cache": "none", "on_reject": "copy"}
+        ok = Normalizer(lang="en", backend="cascade",
+                        backend_config={"stages": [{**stage, **_LIMITS}]})
+        ok.check_requirements(input_is_tokenized=True)
+        missing = Normalizer(lang="en", backend="cascade",
+                             backend_config={"stages": [stage]})
+        with pytest.raises(TokenBudgetConfigError, match="context_window_tokens"):
+            missing.check_requirements(input_is_tokenized=True)
+
+    def test_cascade_stage_without_provider_or_model_is_refused(self):
+        stage = {"name": "llm", "endpoint": _ENDPOINT, "cache": "none",
+                 "on_reject": "copy", **_LIMITS}
+        nz = Normalizer(lang="en", backend="cascade",
+                        backend_config={"stages": [stage]})
+        with pytest.raises(ValueError, match="LLM configuration needs provider and model"):
+            nz.check_requirements(input_is_tokenized=True)
+
+
+# ---------------------------------------------------------------------------
+# D3. Token mode is the default for every entry point
+# ---------------------------------------------------------------------------
+
+class TestTokenModeByDefault:
+    def _nz(self, fake):
+        nz = Normalizer(lang="en", backend="llm", backend_config={
+            "provider": "openai", "model": "gpt-x", "endpoint": _ENDPOINT,
+            "cache": "none", "on_reject": "copy", **_LIMITS})
+        nz._ensure_backend()._provider = fake
+        return nz
+
+    def test_text_api_uses_the_token_slot_protocol(self):
+        fake = ReplyProvider()
+        result = self._nz(fake).normalize("u r late")
+        assert result.text == "you are late"
+        # Every request was a token-slot request, never a sentence rewrite.
+        assert fake.requests and all("sentences" in r for r in fake.requests)
+
+    def test_batch_api_uses_the_token_slot_protocol(self):
+        fake = ReplyProvider()
+        results = self._nz(fake).normalize_batch(["u r late", "gdbye"])
+        assert [r.text for r in results] == ["you are late", "goodbye"]
+        assert fake.requests and all("sentences" in r for r in fake.requests)
+
+    def test_unanswered_slots_fail_the_text_api(self):
+        # Every reply is cut off, recovery included: under the default strict
+        # contract the call fails instead of returning copies.
+        fake = ReplyProvider(lambda request: (C.TRUNCATED, "length"))
+        with pytest.raises(IncompleteGenerationError):
+            self._nz(fake).normalize("u r late")
+        assert len(fake.requests) >= 2               # first try + recovery
 
 
 # ---------------------------------------------------------------------------

@@ -43,7 +43,7 @@ class Table(LlmProvider):
 
 def run(raw, table, *, strip=True, **cfg):
     fake = Table(table)
-    nz = Normalizer(lang="en", backend="llm", backend_config={
+    nz = Normalizer(lang="en", backend="llm", backend_config={"provider": "local", "model": "Qwen2.5-72B-Instruct",
         "cache": "none", "on_reject": "copy", "endpoint": _ENDPOINT, **_LIMITS, **cfg})
     nz._ensure_backend()._provider = fake
     out, _ = nz.normalize_tokens([raw], strip_punct=strip)
@@ -96,7 +96,7 @@ def test_copy_restores_raw_exactly():
 
 def test_protected_token_keeps_raw():
     fake = Table({"u": "you"})
-    nz = Normalizer(lang="en", backend="llm", backend_config={
+    nz = Normalizer(lang="en", backend="llm", backend_config={"provider": "local", "model": "Qwen2.5-72B-Instruct",
         "cache": "none", "on_reject": "copy", "endpoint": _ENDPOINT, **_LIMITS})
     nz._ensure_backend()._provider = fake
     out, _ = nz.normalize_tokens([["(@ann),", "u."]], strip_punct=True, protect_tokens=True)
@@ -126,7 +126,7 @@ def test_trace_names_the_reproduced_affix(tmp_path):
     writer = TraceWriter(str(tmp_path / "t"))
     scope = writer.start_job("in", "out", {}).batch([0])
     fake = Table({"e.a": "e.a."})
-    nz = Normalizer(lang="en", backend="llm", backend_config={
+    nz = Normalizer(lang="en", backend="llm", backend_config={"model": "Qwen2.5-72B-Instruct",
         "provider": "openai", "cache": "none", "on_reject": "copy",
         "endpoint": _ENDPOINT, **_LIMITS})
     nz._ensure_backend()._provider = fake
@@ -209,7 +209,7 @@ def _cascade(stages, provider):
     return nz
 
 
-_LLM_STAGE = {"name": "llm", "mode": "token", "cache": "none", "on_reject": "copy",
+_LLM_STAGE = {"provider": "local", "model": "Qwen2.5-72B-Instruct", "name": "llm", "mode": "token", "cache": "none", "on_reject": "copy",
               "endpoint": _ENDPOINT, **_LIMITS}
 
 

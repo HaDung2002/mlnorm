@@ -149,7 +149,7 @@ class TestParseStages:
         assert parsed[0][0] == "ufal"
 
     def test_no_threshold(self):
-        stages = [("llm", {})]
+        stages = [("llm", {"provider": "local", "model": "Qwen2.5-72B-Instruct"})]
         parsed = _parse_stages(stages)
         assert parsed[0][2] is None  # no min_confidence
 
@@ -157,7 +157,7 @@ class TestParseStages:
         stages = [
             ("mfr", {"min_confidence": 0.95}),
             {"name": "ufal", "min_confidence": 0.7},
-            ("llm", {}),
+            ("llm", {"provider": "local", "model": "Qwen2.5-72B-Instruct"}),
         ]
         parsed = _parse_stages(stages)
         assert len(parsed) == 3

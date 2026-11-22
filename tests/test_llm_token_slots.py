@@ -112,7 +112,7 @@ class ScriptedProvider(LlmProvider):
 
 
 def _nz(provider, **cfg):
-    config = {"cache": "none", "on_reject": "copy", "endpoint": _ENDPOINT,
+    config = {"provider": "local", "model": "Qwen2.5-72B-Instruct", "cache": "none", "on_reject": "copy", "endpoint": _ENDPOINT,
               **_LIMITS}
     config.update(cfg)
     nz = Normalizer(lang="en", backend="llm", backend_config=config)
@@ -443,7 +443,7 @@ class TestResponseValidation:
 
 class TestDeletionPolicy:
     def test_deletion_is_off_by_default(self):
-        assert LlmBackend(endpoint=_ENDPOINT).cfg.allow_deletion is False
+        assert LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", endpoint=_ENDPOINT).cfg.allow_deletion is False
 
     def test_prompt_states_the_policy(self):
         off, on = EchoProvider(), EchoProvider()
@@ -455,7 +455,7 @@ class TestDeletionPolicy:
     @pytest.mark.parametrize("value", ["yes", 1, "false"])
     def test_policy_must_be_a_boolean(self, value):
         with pytest.raises(ValueError, match="allow_deletion"):
-            LlmBackend(endpoint=_ENDPOINT, allow_deletion=value)
+            LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", endpoint=_ENDPOINT, allow_deletion=value)
 
     @pytest.mark.parametrize("strict", [True, False])
     def test_deletion_when_disabled_is_rejected(self, strict):
@@ -545,11 +545,11 @@ class TestProtocolCacheIdentity:
         _nz(probe).normalize_tokens([["u", "."]])
         system = probe.systems[0]
         user = _format_token_slot_request(probe.requests[0]["sentences"])
-        cfg = LlmBackend(endpoint=_ENDPOINT, **_LIMITS).cfg
+        cfg = LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", endpoint=_ENDPOINT, **_LIMITS).cfg
 
         # The request format (prompt version + response format) the backend
         # keys this request under.
-        request_format = LlmBackend(endpoint=_ENDPOINT, **_LIMITS)._response_format(1)[1]
+        request_format = LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", endpoint=_ENDPOINT, **_LIMITS)._response_format(1)[1]
 
         def scenario(name, protocol, completion=False):
             # Its own database: a miss stores the fresh answer, which must
@@ -683,7 +683,7 @@ class TestOtherBackendsUnchanged:
         fake = EchoProvider()
         nz = Normalizer(lang="en", backend="cascade", backend_config={"stages": [
             ("l04_fixed", {"min_confidence": 0.9}),
-            ("llm", {"mode": "token", "cache": "none", "on_reject": "copy",
+            ("llm", {"provider": "local", "model": "Qwen2.5-72B-Instruct", "mode": "token", "cache": "none", "on_reject": "copy",
                      "endpoint": _ENDPOINT, **_LIMITS}),
         ]})
         cascade = nz._ensure_backend()
@@ -705,7 +705,7 @@ class TestOtherBackendsUnchanged:
         assert PredictOptions().for_sentences([1]).slot_sources is None
 
     def test_llm_refuses_addresses_that_do_not_match_the_call(self):
-        backend = LlmBackend(endpoint=_ENDPOINT, cache="none", mode="token")
+        backend = LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", endpoint=_ENDPOINT, cache="none", mode="token")
         backend._provider = EchoProvider()
         sent = [Token("u", 0, 1, TokenKind.WORD, False)]
         bad = PredictOptions(slot_sources=(SlotSource(0, (0,), ("u",)),) * 2)

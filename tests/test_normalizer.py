@@ -440,7 +440,7 @@ class TestAlignmentFidelity:
 
     def test_llm_string_mode_has_derived_fidelity(self):
         from mlnorm.backends.llm import LlmBackend
-        b = LlmBackend(
+        b = LlmBackend(provider="local", model="Qwen2.5-72B-Instruct",
             cache="none", on_reject="copy",
             mode="string", endpoint="http://localhost:8000/v1",
         )
@@ -448,7 +448,7 @@ class TestAlignmentFidelity:
 
     def test_llm_token_mode_has_native_fidelity(self):
         from mlnorm.backends.llm import LlmBackend
-        b = LlmBackend(
+        b = LlmBackend(provider="local", model="Qwen2.5-72B-Instruct",
             cache="none", on_reject="copy",
             mode="token", endpoint="http://localhost:8000/v1",
         )
@@ -457,7 +457,7 @@ class TestAlignmentFidelity:
     def test_llm_get_alignment_fidelity_default_matches_capabilities(self):
         """get_alignment_fidelity() returns static capability before predict()."""
         from mlnorm.backends.llm import LlmBackend
-        b = LlmBackend(
+        b = LlmBackend(provider="local", model="Qwen2.5-72B-Instruct",
             cache="none", on_reject="copy",
             mode="string", endpoint="http://localhost:8000/v1",
         )
@@ -466,7 +466,7 @@ class TestAlignmentFidelity:
     def test_llm_get_alignment_fidelity_token_mode(self):
         """get_alignment_fidelity() returns 'native' after token-mode path."""
         from mlnorm.backends.llm import LlmBackend
-        b = LlmBackend(
+        b = LlmBackend(provider="local", model="Qwen2.5-72B-Instruct",
             cache="none", on_reject="copy",
             mode="string", endpoint="http://localhost:8000/v1",
         )

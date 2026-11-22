@@ -84,7 +84,10 @@ class RewritingProvider(LlmProvider):
 
 
 def _nz(provider, **cfg):
-    config = {"cache": "none", "on_reject": "copy", "endpoint": _ENDPOINT}
+    # The fake provider also reports its limits; a provider that is not
+    # huggingface must have them in the config (the smaller value wins).
+    config = {"provider": "local", "model": "Qwen2.5-72B-Instruct", "cache": "none", "on_reject": "copy", "endpoint": _ENDPOINT,
+              "context_window_tokens": 32768, "max_output_tokens": 8192}
     config.update(cfg)
     nz = Normalizer(lang="en", backend="llm", backend_config=config)
     nz._ensure_backend()._provider = provider
@@ -131,7 +134,8 @@ class TestRepresentativeFixture:
     def test_protected_only_sentence_makes_no_request_and_needs_no_limits(self):
         fake = RewritingProvider(limits=None)      # no limits from anywhere
         sentence = ["@u", "(#u)", "-5", "12.5", "1️⃣", "👍🏽", "http://x.y/z", "."]
-        out, alignment = _nz(fake).normalize_tokens([sentence], strip_punct=True)
+        nz = _nz(fake, context_window_tokens=None, max_output_tokens=None)
+        out, alignment = nz.normalize_tokens([sentence], strip_punct=True)
         assert out == [sentence]
         assert fake.requests == []
         assert set(_sources(alignment)) == {"passthrough"}
@@ -321,7 +325,8 @@ class TestContractsStillHold:
         from mlnorm.backend import PredictOptions
         from mlnorm.models import Token, TokenKind
 
-        backend = LlmBackend(endpoint=_ENDPOINT, cache="none", mode="token")
+        backend = LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", endpoint=_ENDPOINT, cache="none", mode="token",
+                             context_window_tokens=32768, max_output_tokens=8192)
         fake = RewritingProvider()
         backend._provider = fake
         sentence = [Token(t, 0, len(t), TokenKind.WORD, True) for t in ["@u", "u", "-5"]]
@@ -376,8 +381,8 @@ class TestRunnerAndCascade:
         fake = RewritingProvider()
         nz = Normalizer(lang="en", backend="cascade", backend_config={"stages": [
             ("l06_first", {"min_confidence": 0.9}),
-            ("llm", {"mode": "token", "cache": "none", "on_reject": "copy",
-                     "endpoint": _ENDPOINT}),
+            ("llm", {"provider": "local", "model": "Qwen2.5-72B-Instruct", "mode": "token", "cache": "none", "on_reject": "copy",
+                     "endpoint": _ENDPOINT, "context_window_tokens": 32768, "max_output_tokens": 8192}),
         ]})
         nz._ensure_backend()._ensure_stages()[1][0]._provider = fake
         corpus = [["r"], ["@u", "u", "-5"], ["wanna", "1️⃣"]]
@@ -428,7 +433,7 @@ class TestSharedIdentifierHelper:
         from mlnorm.backends.llm import LlmBackend
         from mlnorm.backends.llm.prompts import _token_slot_system_prompt
 
-        backend = LlmBackend(endpoint=_ENDPOINT, cache="none")
+        backend = LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", endpoint=_ENDPOINT, cache="none")
         assert "Never change usernames" in backend._build_system_prompt("en")
         assert "Never change usernames" not in _token_slot_system_prompt(
             "English", allow_deletion=False)
@@ -487,7 +492,7 @@ class TestIdentifierCoverage:
     @pytest.mark.parametrize("strip", [True, False])
     def test_thai_hashtag_under_thai_profile(self, strip):
         fake = RewritingProvider()
-        nz = Normalizer(lang="th", backend="llm", backend_config={
+        nz = Normalizer(lang="th", backend="llm", backend_config={"provider": "local", "model": "Qwen2.5-72B-Instruct",
             "cache": "none", "on_reject": "copy", "endpoint": _ENDPOINT})
         nz._ensure_backend()._provider = fake
         out, _ = nz.normalize_tokens([["#ข่าว"]], strip_punct=strip, protect_tokens=True)

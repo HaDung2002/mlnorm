@@ -101,10 +101,9 @@ class MockProvider(LlmProvider):
 
 class TestLlmConfig:
     def test_defaults(self):
-        cfg = LlmConfig()
-        assert cfg.mode == "string"
-        assert cfg.provider == "local"
-        assert cfg.model == "Qwen2.5-72B-Instruct"
+        cfg = LlmConfig(provider="openai", model="gpt-x")
+        assert cfg.mode == "token"            # string mode is chosen explicitly
+        assert (cfg.provider, cfg.model) == ("openai", "gpt-x")
         assert cfg.temperature == 0.0
         assert cfg.seed == 0
         assert cfg.max_tokens == 256
@@ -134,9 +133,28 @@ class TestLlmConfig:
         assert cfg.cache == "none"
 
     def test_frozen(self):
-        cfg = LlmConfig()
+        cfg = LlmConfig(provider="openai", model="gpt-x")
         with pytest.raises(AttributeError):
-            cfg.mode = "token"
+            cfg.mode = "string"
+
+    @pytest.mark.parametrize("given, missing", [
+        ({}, "provider and model"),
+        ({"provider": "openai"}, "model"),
+        ({"model": "gpt-x"}, "provider"),
+        ({"provider": " ", "model": None}, "provider and model"),
+    ])
+    def test_provider_and_model_are_required(self, given, missing):
+        # No implicit model: the public dataclass refuses one, so an
+        # LlmBackend(**asdict(cfg)) round trip cannot introduce one either.
+        with pytest.raises(ValueError, match=f"LLM configuration needs {missing} "):
+            LlmConfig(context_window_tokens=32768, max_output_tokens=8192, **given)
+
+    def test_asdict_round_trip_keeps_the_explicit_choice(self):
+        import dataclasses
+        cfg = LlmConfig(provider="openai", model="gpt-x", endpoint=_TEST_ENDPOINT,
+                        context_window_tokens=32768, max_output_tokens=8192)
+        backend = LlmBackend(**dataclasses.asdict(cfg))
+        assert backend.cfg == cfg
 
 
 # ---------------------------------------------------------------------------
@@ -418,11 +436,11 @@ class TestLlmBackendAttributes:
         assert _REGISTRY["llm"] is LlmBackend
 
     def test_name(self):
-        b = LlmBackend(endpoint=_TEST_ENDPOINT, cache="none", on_reject="copy")
+        b = LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", endpoint=_TEST_ENDPOINT, cache="none", on_reject="copy")
         assert b.name == "llm"
 
     def test_capabilities_string_mode(self):
-        b = LlmBackend(endpoint=_TEST_ENDPOINT, cache="none", on_reject="copy")
+        b = LlmBackend(mode="string", provider="local", model="Qwen2.5-72B-Instruct", endpoint=_TEST_ENDPOINT, cache="none", on_reject="copy")
         cap = b.capabilities
         assert cap.granularity == "string"
         assert cap.provides_scores is True
@@ -432,23 +450,23 @@ class TestLlmBackendAttributes:
         assert cap.batchable is True
 
     def test_capabilities_token_mode(self):
-        b = LlmBackend(mode="token", endpoint=_TEST_ENDPOINT, cache="none", on_reject="copy")
+        b = LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", mode="token", endpoint=_TEST_ENDPOINT, cache="none", on_reject="copy")
         assert b.capabilities.granularity == "token"
 
     def test_capabilities_no_scores(self):
-        b = LlmBackend(scoring="none", endpoint=_TEST_ENDPOINT, cache="none", on_reject="copy")
+        b = LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", scoring="none", endpoint=_TEST_ENDPOINT, cache="none", on_reject="copy")
         assert b.capabilities.provides_scores is False
 
     def test_capabilities_requires_network(self):
-        b = LlmBackend(provider="openai", cache="none", on_reject="copy")
+        b = LlmBackend(model="Qwen2.5-72B-Instruct", provider="openai", cache="none", on_reject="copy")
         assert b.capabilities.requires_network is True
 
     def test_capabilities_local_no_network(self):
-        b = LlmBackend(provider="local", endpoint=_TEST_ENDPOINT, cache="none", on_reject="copy")
+        b = LlmBackend(model="Qwen2.5-72B-Instruct", provider="local", endpoint=_TEST_ENDPOINT, cache="none", on_reject="copy")
         assert b.capabilities.requires_network is False
 
     def test_capabilities_huggingface_no_network(self):
-        b = LlmBackend(provider="huggingface", cache="none", on_reject="copy")
+        b = LlmBackend(model="Qwen2.5-72B-Instruct", provider="huggingface", cache="none", on_reject="copy")
         assert b.capabilities.requires_network is False
 
     def test_huggingface_config_fields(self):
@@ -466,18 +484,41 @@ class TestLlmBackendAttributes:
 
     def test_rejects_unknown_config_keys(self):
         with pytest.raises(ValueError, match="Unknown LLM config key"):
-            LlmBackend(cache="none", on_reject="copy", unknown_key="value",
+            LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", cache="none", on_reject="copy", unknown_key="value",
                         endpoint=_TEST_ENDPOINT)
 
     def test_rejects_local_without_endpoint(self):
         with pytest.raises(ValueError, match="provider='local' requires an endpoint"):
-            LlmBackend(provider="local", endpoint=None, cache="none", on_reject="copy")
+            LlmBackend(model="Qwen2.5-72B-Instruct", provider="local", endpoint=None, cache="none", on_reject="copy")
 
-    def test_default_constructor_works(self):
-        """Default LlmBackend() should work — provider='local' with default endpoint."""
-        b = LlmBackend(cache="none", on_reject="copy")
-        assert b.cfg.provider == "local"
+    def test_local_provider_gets_the_default_endpoint(self):
+        """provider='local' without an endpoint uses the local default one."""
+        b = LlmBackend(provider="local", model="m", cache="none", on_reject="copy")
         assert b.cfg.endpoint == "http://localhost:8000/v1"
+
+
+class TestProviderAndModelRequired:
+    """No placeholder provider or model is ever sent a request."""
+
+    @pytest.mark.parametrize("given, missing", [
+        ({}, "provider and model"),
+        ({"provider": "openai"}, "model"),
+        ({"model": "gpt-x"}, "provider"),
+    ])
+    def test_missing_fields_are_named(self, given, missing):
+        with pytest.raises(ValueError, match=f"LLM configuration needs {missing} "):
+            LlmBackend(cache="none", on_reject="copy", **given)
+
+    @pytest.mark.parametrize("field", ["provider", "model"])
+    @pytest.mark.parametrize("value", [None, "", "   "])
+    def test_empty_values_are_refused(self, field, value):
+        cfg = {"provider": "openai", "model": "gpt-x", field: value}
+        with pytest.raises(ValueError, match=f"needs {field} "):
+            LlmBackend(cache="none", on_reject="copy", **cfg)
+
+    def test_explicit_values_are_used(self):
+        b = LlmBackend(provider="openai", model="gpt-x", cache="none", on_reject="copy")
+        assert (b.cfg.provider, b.cfg.model) == ("openai", "gpt-x")
 
 
 # ---------------------------------------------------------------------------
@@ -486,7 +527,7 @@ class TestLlmBackendAttributes:
 
 class TestLlmBackendGuards:
     def _make_backend(self, **overrides):
-        defaults = {"cache": "none", "on_reject": "copy", "endpoint": _TEST_ENDPOINT}
+        defaults = {"provider": "local", "model": "Qwen2.5-72B-Instruct", "cache": "none", "on_reject": "copy", "endpoint": _TEST_ENDPOINT}
         defaults.update(overrides)
         return LlmBackend(**defaults)
 
@@ -568,7 +609,7 @@ class TestLlmBackendGuards:
 
 class TestLlmBackendPredictString:
     def _make_backend_with_mock(self, responses, **cfg_overrides):
-        defaults = {
+        defaults = {"mode": "string", "provider": "local", "model": "Qwen2.5-72B-Instruct",
             "cache": "none",
             "on_reject": "copy",
             "max_edit_ratio": None,
@@ -682,7 +723,7 @@ class TestLlmBackendPredictString:
 
 class TestLlmBackendPredict:
     def _make_backend_with_mock(self, responses, **cfg_overrides):
-        defaults = {
+        defaults = {"provider": "local", "model": "Qwen2.5-72B-Instruct",
             "cache": "none",
             "on_reject": "copy",
             "max_edit_ratio": None,
@@ -701,7 +742,7 @@ class TestLlmBackendPredict:
     def test_string_mode_bridges_to_tokens(self):
         b = self._make_backend_with_mock([
             LlmResponse(text="you ok"),
-        ])
+        ], mode="string")
         tokens = [_tok("u", 0, 1), _tok("ok", 2, 4, space_after=False)]
         result = b.predict([tokens], "en", PredictOptions())
         assert len(result) == 1
@@ -723,7 +764,7 @@ class TestLlmBackendPredict:
         assert result[0][1].output == "ok"
 
     def test_empty_input(self):
-        b = self._make_backend_with_mock([])
+        b = self._make_backend_with_mock([], mode="string")
         result = b.predict([], "en", PredictOptions())
         assert result == []
 
@@ -795,7 +836,7 @@ class TestLlmBackendPredict:
 class TestLlmBackendCache:
     def test_cache_hit_avoids_provider_call(self, tmp_path):
         cache_path = str(tmp_path / "test.db")
-        b = LlmBackend(
+        b = LlmBackend(mode="string", provider="local", model="Qwen2.5-72B-Instruct",
             cache="sqlite", cache_path=cache_path,
             on_reject="copy",
             max_edit_ratio=None, max_len_ratio=None,
@@ -822,17 +863,17 @@ class TestLlmBackendCache:
 
 class TestLlmBackendPrompts:
     def test_system_prompt_contains_language(self):
-        b = LlmBackend(endpoint=_TEST_ENDPOINT, cache="none", on_reject="copy")
+        b = LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", endpoint=_TEST_ENDPOINT, cache="none", on_reject="copy")
         prompt = b._build_system_prompt("en")
         assert "English" in prompt
 
     def test_system_prompt_unknown_language(self):
-        b = LlmBackend(endpoint=_TEST_ENDPOINT, cache="none", on_reject="copy")
+        b = LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", endpoint=_TEST_ENDPOINT, cache="none", on_reject="copy")
         prompt = b._build_system_prompt("xx")
         assert "xx" in prompt
 
     def test_user_prompt_contains_input(self):
-        b = LlmBackend(endpoint=_TEST_ENDPOINT, cache="none", on_reject="copy")
+        b = LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", endpoint=_TEST_ENDPOINT, cache="none", on_reject="copy")
         prompt = b._build_user_prompt("hello world", "en")
         assert "hello world" in prompt
         assert "Input:" in prompt
@@ -846,70 +887,70 @@ class TestLlmBackendPrompts:
 class TestConfigValidation:
     def test_invalid_mode_raises(self):
         with pytest.raises(ValueError, match="Invalid mode"):
-            LlmBackend(mode="tokne", endpoint=_TEST_ENDPOINT,
+            LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", mode="tokne", endpoint=_TEST_ENDPOINT,
                         cache="none", on_reject="copy")
 
     def test_invalid_scoring_raises(self):
         with pytest.raises(ValueError, match="Invalid scoring"):
-            LlmBackend(scoring="self-consistency", endpoint=_TEST_ENDPOINT,
+            LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", scoring="self-consistency", endpoint=_TEST_ENDPOINT,
                         cache="none", on_reject="copy")
 
     def test_invalid_on_reject_raises(self):
         with pytest.raises(ValueError, match="Invalid on_reject"):
-            LlmBackend(on_reject="foo", endpoint=_TEST_ENDPOINT, cache="none")
+            LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", on_reject="foo", endpoint=_TEST_ENDPOINT, cache="none")
 
     def test_invalid_cache_raises(self):
         with pytest.raises(ValueError, match="Invalid cache"):
-            LlmBackend(cache="redis", endpoint=_TEST_ENDPOINT, on_reject="copy")
+            LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", cache="redis", endpoint=_TEST_ENDPOINT, on_reject="copy")
 
     def test_batch_sentences_zero_raises(self):
         with pytest.raises(ValueError, match="batch_sentences must be >= 1"):
-            LlmBackend(batch_sentences=0, endpoint=_TEST_ENDPOINT,
+            LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", batch_sentences=0, endpoint=_TEST_ENDPOINT,
                         cache="none", on_reject="copy")
 
     def test_max_retries_zero_raises(self):
         with pytest.raises(ValueError, match="max_retries must be >= 1"):
-            LlmBackend(max_retries=0, endpoint=_TEST_ENDPOINT,
+            LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", max_retries=0, endpoint=_TEST_ENDPOINT,
                         cache="none", on_reject="copy")
 
     def test_negative_temperature_raises(self):
         with pytest.raises(ValueError, match="temperature must be >= 0"):
-            LlmBackend(temperature=-1.0, endpoint=_TEST_ENDPOINT,
+            LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", temperature=-1.0, endpoint=_TEST_ENDPOINT,
                         cache="none", on_reject="copy")
 
     def test_invalid_provider_raises(self):
         with pytest.raises(ValueError, match="Invalid provider"):
-            LlmBackend(provider="gemini", cache="none", on_reject="copy")
+            LlmBackend(model="Qwen2.5-72B-Instruct", provider="gemini", cache="none", on_reject="copy")
 
     def test_unimplemented_shots_raises(self):
         with pytest.raises(NotImplementedError, match="shots.*not yet implemented"):
-            LlmBackend(shots=10, endpoint=_TEST_ENDPOINT,
+            LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", shots=10, endpoint=_TEST_ENDPOINT,
                         cache="none", on_reject="copy")
 
     def test_unimplemented_prompt_pack_raises(self):
         with pytest.raises(NotImplementedError, match="prompt_pack.*not yet implemented"):
-            LlmBackend(prompt_pack="/some/path", endpoint=_TEST_ENDPOINT,
+            LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", prompt_pack="/some/path", endpoint=_TEST_ENDPOINT,
                         cache="none", on_reject="copy")
 
     def test_unimplemented_sem_floor_raises(self):
         with pytest.raises(NotImplementedError, match="sem_floor.*not yet implemented"):
-            LlmBackend(sem_floor=0.8, endpoint=_TEST_ENDPOINT,
+            LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", sem_floor=0.8, endpoint=_TEST_ENDPOINT,
                         cache="none", on_reject="copy")
 
     def test_default_unimplemented_values_ok(self):
         """Default values for unimplemented fields should not raise."""
-        b = LlmBackend(endpoint=_TEST_ENDPOINT, cache="none", on_reject="copy")
+        b = LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", endpoint=_TEST_ENDPOINT, cache="none", on_reject="copy")
         assert b.cfg.shots == 0
         assert b.cfg.sem_floor is None
 
     def test_invalid_torch_dtype_raises(self):
         with pytest.raises(ValueError, match="Invalid torch_dtype"):
-            LlmBackend(torch_dtype="int8", endpoint=_TEST_ENDPOINT,
+            LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", torch_dtype="int8", endpoint=_TEST_ENDPOINT,
                         cache="none", on_reject="copy")
 
     def test_invalid_max_edit_ratio_raises(self):
         with pytest.raises(ValueError, match="max_edit_ratio must be in"):
-            LlmBackend(max_edit_ratio=1.5, endpoint=_TEST_ENDPOINT,
+            LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", max_edit_ratio=1.5, endpoint=_TEST_ENDPOINT,
                         cache="none", on_reject="copy")
 
 
@@ -944,7 +985,7 @@ class TestPassthroughGuardReject:
 
     def test_guard_integration_rejects_and_falls_back(self):
         """Full guard pipeline should reject when passthrough token is missing."""
-        b = LlmBackend(
+        b = LlmBackend(mode="string", provider="local", model="Qwen2.5-72B-Instruct",
             endpoint=_TEST_ENDPOINT, cache="none", on_reject="copy",
             enforce_passthrough=True, max_edit_ratio=None, max_len_ratio=None,
         )
@@ -1175,7 +1216,7 @@ class TestDPAlignerMiddleDeletion:
 
 class TestRetryableErrors:
     def _make_backend_with_mock(self, **cfg_overrides):
-        defaults = {
+        defaults = {"mode": "string", "provider": "local", "model": "Qwen2.5-72B-Instruct",
             "cache": "none", "on_reject": "copy",
             "max_edit_ratio": None, "max_len_ratio": None,
             "enforce_passthrough": False, "endpoint": _TEST_ENDPOINT,
@@ -1221,7 +1262,7 @@ class TestRetryableErrors:
 
 class TestLlmBackendPredictText:
     def _backend(self, responses, **overrides):
-        defaults = {
+        defaults = {"mode": "string", "provider": "local", "model": "Qwen2.5-72B-Instruct",
             "cache": "none",
             "on_reject": "copy",
             "max_edit_ratio": None,
@@ -1265,7 +1306,7 @@ class TestLlmBackendPredictText:
         """
         from mlnorm.normalizer import Normalizer
 
-        nz = Normalizer(lang="en", backend="llm", backend_config={
+        nz = Normalizer(lang="en", backend="llm", backend_config={"mode": "string", "provider": "local", "model": "Qwen2.5-72B-Instruct",
             "cache": "none", "on_reject": "copy", "max_edit_ratio": None,
             "max_len_ratio": None, "enforce_passthrough": False,
             "endpoint": _TEST_ENDPOINT, "batch_sentences": 1,
@@ -1286,7 +1327,7 @@ class TestLlmBackendPredictText:
 
 class TestLlmDocumentContext:
     def _backend(self, n_responses=3, **overrides):
-        defaults = {
+        defaults = {"mode": "string", "provider": "local", "model": "Qwen2.5-72B-Instruct",
             "cache": "none",
             "on_reject": "copy",
             "max_edit_ratio": None,
@@ -1350,7 +1391,7 @@ class TestLlmDocumentContextAcrossBatches:
     """
 
     def _backend(self, batch_sentences, n_responses=4):
-        b = LlmBackend(
+        b = LlmBackend(mode="string", provider="local", model="Qwen2.5-72B-Instruct",
             cache="none", on_reject="copy", max_edit_ratio=None,
             max_len_ratio=None, enforce_passthrough=False,
             endpoint=_TEST_ENDPOINT, batch_sentences=batch_sentences,
@@ -1411,7 +1452,7 @@ class TestLlmDocumentSession:
     def test_session_carries_history_between_chunks(self):
         from mlnorm.normalizer import Normalizer
 
-        nz = Normalizer(lang="en", backend="llm", backend_config={
+        nz = Normalizer(lang="en", backend="llm", backend_config={"mode": "string", "provider": "local", "model": "Qwen2.5-72B-Instruct",
             "cache": "none", "on_reject": "copy", "max_edit_ratio": None,
             "max_len_ratio": None, "enforce_passthrough": False,
             "endpoint": _TEST_ENDPOINT, "batch_sentences": 2,

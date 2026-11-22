@@ -72,7 +72,10 @@ class AnswerProvider(LlmProvider):
 
 
 def _nz(provider, **cfg):
-    config = {"cache": "none", "on_reject": "copy", "endpoint": _ENDPOINT}
+    # The fake provider also reports its limits; a provider that is not
+    # huggingface must have them in the config (the smaller value wins).
+    config = {"provider": "local", "model": "Qwen2.5-72B-Instruct", "cache": "none", "on_reject": "copy", "endpoint": _ENDPOINT,
+              "context_window_tokens": 32768, "max_output_tokens": 8192}
     config.update(cfg)
     nz = Normalizer(lang="en", backend="llm", backend_config=config)
     nz._ensure_backend()._provider = provider

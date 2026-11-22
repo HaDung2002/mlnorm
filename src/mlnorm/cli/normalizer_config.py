@@ -323,6 +323,7 @@ def build_normalizer(
     *,
     preflight: bool = True,
     input_is_tokenized: bool = False,
+    force_token_mode: bool = False,
 ):
     """Construct a ``Normalizer`` from *config*.
 
@@ -332,6 +333,10 @@ def build_normalizer(
 
     Args:
         config: Parsed CLI configuration.
+        force_token_mode: Forwarded to ``check_requirements()``. Set it for
+            commands that always use the token-slot protocol, so the backend
+            checks what that protocol needs (LLM: the model's token limits)
+            even when its config says ``mode: string``.
         input_is_tokenized: Forwarded to ``check_requirements()``. Set it for
             commands whose input is already tokenized, so the preflight does
             not demand a segmenter the run will never call.
@@ -347,6 +352,9 @@ def build_normalizer(
         ValueError: From ``validate_config()``, naming the option at fault
             (e.g. a missing ``--lang`` or ``--backend``).
         ImportError: From the preflight check, naming the missing extra.
+        ValueError: Also from the preflight check, for a backend
+            configuration the run cannot use (e.g. LLM without ``provider``
+            or ``model``, or token mode without the model's limits).
     """
     from mlnorm.normalizer import Normalizer
 
@@ -429,6 +437,7 @@ def build_normalizer(
     normalizer = Normalizer(**kwargs)
 
     if preflight:
-        normalizer.check_requirements(input_is_tokenized=input_is_tokenized)
+        normalizer.check_requirements(input_is_tokenized=input_is_tokenized,
+                                      force_token_mode=force_token_mode)
 
     return normalizer

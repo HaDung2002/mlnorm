@@ -49,11 +49,12 @@ def _run_normalize(args: argparse.Namespace) -> None:
 
     config = load_normalizer_config(args)
 
-    # build_normalizer() preflights optional dependencies, so a missing
-    # extra is reported before the input file is read.
+    # build_normalizer() preflights optional dependencies and the backend
+    # configuration, so a missing extra or an unusable configuration is
+    # reported before the input file is read.
     try:
         nz = build_normalizer(config)
-    except ImportError as exc:
+    except (ImportError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(2)
 

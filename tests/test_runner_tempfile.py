@@ -43,7 +43,7 @@ class Echo(LlmProvider):
 
 
 def nz_with(provider):
-    nz = Normalizer(lang="en", backend="llm", backend_config={
+    nz = Normalizer(lang="en", backend="llm", backend_config={"model": "Qwen2.5-72B-Instruct",
         "provider": "openai", "cache": "none", "on_reject": "copy",
         "endpoint": "http://localhost:9999/v1", "context_window_tokens": 32768,
         "max_output_tokens": 8192})

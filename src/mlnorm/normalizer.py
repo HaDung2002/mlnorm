@@ -10,9 +10,9 @@ Orchestrates the pipeline:
 Two backend granularities are supported, and they are *not* forced into the
 same mould:
 
-* token-level backends (UFAL, MFR, cascade, LLM in ``mode="token"``) go
-  through ``predict()`` → abstention → reconstruction;
-* string-level backends (LLM in its official ``mode="string"``) go through
+* token-level backends (UFAL, MFR, cascade, LLM in its default
+  ``mode="token"``) go through ``predict()`` → abstention → reconstruction;
+* string-level backends (LLM with ``mode="string"``, chosen explicitly) go through
   ``predict_text()`` and their sentence output is returned verbatim, with a
   derived token view attached for alignment and provenance.
 """
@@ -315,6 +315,26 @@ def _trace_sentences(trace, sentences, ids, sub_map, token_sentences,
                        for n, (_sub, start, end) in enumerate(fragments)],
             options=options,
         )
+
+
+def _accepts_keyword(func, name: str) -> bool:
+    """
+    Whether *func* can be called with the keyword argument *name*: a
+    parameter of that name that may be passed by keyword, or ``**kwargs``.
+    A positional-only parameter of the same name does not count.
+    """
+    import inspect
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    param = params.get(name)
+    if param is not None and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+        return True
+    # **kwargs takes the keyword whatever the parameter is called — even
+    # ``**force_token_mode``.
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 class Normalizer:
@@ -659,6 +679,7 @@ class Normalizer:
         lang: Optional[str] = None,
         *,
         input_is_tokenized: bool = False,
+        force_token_mode: bool = False,
     ) -> None:
         """
         Verify that this configuration's optional dependencies are installed.
@@ -685,9 +706,18 @@ class Normalizer:
                 install that the run cannot use — Japanese and Thai are the
                 cases where this bites. Backend and language-detection checks
                 still apply.
+            force_token_mode: Set for callers that will use the token-slot
+                protocol whatever the backend's own mode
+                (:meth:`normalize_tokens`), so the backend checks what that
+                protocol needs — for the LLM, the model's token limits.
+                Forwarded only to a backend whose ``check_requirements``
+                takes it; distinct from *input_is_tokenized*, which is about
+                the segmenter.
 
         Raises:
             ImportError: With the ``pip install`` command needed.
+            ValueError: A backend configuration the run cannot use (e.g. LLM
+                token mode without the model's limits).
         """
         effective = lang or self.default_lang
         if effective == "auto":
@@ -702,7 +732,10 @@ class Normalizer:
         backend = self._ensure_backend()
         check = getattr(backend, "check_requirements", None)
         if callable(check):
-            check()
+            if force_token_mode and _accepts_keyword(check, "force_token_mode"):
+                check(force_token_mode=True)
+            else:
+                check()
 
     # ------------------------------------------------------------------
     # Single-string normalization

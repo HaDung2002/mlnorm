@@ -55,10 +55,14 @@ def _run_normalize_dataset(args: argparse.Namespace) -> None:
 
     config = load_normalizer_config(args)
     # build_normalizer() preflights optional dependencies (tokenizer,
-    # backend, language detection) before any file is processed.
+    # backend, language detection) and the backend configuration before any
+    # file is processed. Token-level records go through normalize_tokens(),
+    # i.e. the token-slot protocol whatever the backend config's mode.
     try:
-        nz = build_normalizer(config)
-    except ImportError as exc:
+        nz = build_normalizer(
+            config, force_token_mode=dataset_io.granularity == "token",
+        )
+    except (ImportError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(2)
 
