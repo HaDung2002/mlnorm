@@ -159,7 +159,9 @@ def add_normalizer_arguments(
                         help="Normalization backend: mfr, ufal, llm or "
                              "cascade (required)")
     parser.add_argument("--backend-config", type=str, default=None,
-                        help="Path to backend config YAML file")
+                        help="Path to backend config YAML file (needs PyYAML: "
+                             "the llm and llm-huggingface extras install it, "
+                             "for other backends the yaml extra)")
 
     # -- Merge repair --
     if FeatureSet.MERGE_REPAIR in feature_set:
@@ -318,9 +320,20 @@ def validate_config(config: NormalizerConfig) -> None:
 # Factory
 # ---------------------------------------------------------------------------
 
-def load_yaml_file(path: str, flag: str):
+_YAML_INSTALL = "pip install mlnorm[yaml]"
+# The LLM extras declare PyYAML themselves (the CLI configures LLM only
+# through --backend-config), so an LLM user is pointed at the extra they need
+# anyway rather than at a second one.
+_YAML_INSTALL_LLM = ("pip install mlnorm[llm] (or mlnorm[llm-huggingface] "
+                     "for the huggingface provider)")
+
+
+def load_yaml_file(path: str, flag: str, *, install: str = _YAML_INSTALL):
     """
     Read the YAML file given with *flag*, reporting a problem by *flag*.
+
+    Args:
+        install: The install command named when PyYAML is missing.
 
     Raises:
         ImportError: PyYAML is not installed (names the extra).
@@ -335,7 +348,7 @@ def load_yaml_file(path: str, flag: str):
         import yaml
     except ImportError:
         raise ImportError(
-            f"{flag} requires pyyaml. Install it with: pip install mlnorm[yaml]"
+            f"{flag} requires PyYAML. Install it with: {install}"
         ) from None
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -410,7 +423,11 @@ def build_normalizer(
     # Load backend config YAML
     backend_config = None
     if config.backend_config_path:
-        backend_config = load_yaml_file(config.backend_config_path, "--backend-config")
+        backend_config = load_yaml_file(
+            config.backend_config_path, "--backend-config",
+            install=(_YAML_INSTALL_LLM if config.backend == "llm"
+                     else _YAML_INSTALL),
+        )
 
         # Validate YAML root is a mapping
         if backend_config is not None and not isinstance(backend_config, dict):

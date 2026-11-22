@@ -1195,3 +1195,56 @@ def test_trace_help_points_at_the_package_not_a_checkout_script():
     assert "scripts/" not in action.help
     assert "mlnorm.llm_trace.load_trace()" in action.help
     assert callable(llm_trace.load_trace)
+
+
+class TestYamlDependencyForBackendConfig:
+    """T11: the CLI reads LLM settings only from YAML, so the LLM extras carry
+    PyYAML, and a missing PyYAML names the extra the user needs anyway."""
+
+    @pytest.mark.parametrize("backend, names, not_names", [
+        ("llm", "mlnorm[llm]", "mlnorm[yaml]"),
+        ("mfr", "mlnorm[yaml]", "mlnorm[llm]"),
+    ])
+    def test_missing_pyyaml_names_the_extra_for_the_backend(
+            self, tmp_path, capsys, backend, names, not_names):
+        cfg = tmp_path / "backend.yaml"
+        cfg.write_text("provider: openai\nmodel: m\n", encoding="utf-8")
+        with patch.dict(sys.modules, {"yaml": None}):
+            code = _run_cli(["normalize", "--lang", "en", "--backend", backend,
+                             "--backend-config", str(cfg),
+                             "--input", str(tmp_path / "never-read.txt")])
+        err = capsys.readouterr().err
+        assert code == 2 and "--backend-config requires pyyaml" in err.lower()
+        assert names in err and not_names not in err and "Traceback" not in err
+
+    def test_dict_build_config_without_pyyaml_names_the_yaml_extra(
+            self, tmp_path, capsys):
+        cfg = tmp_path / "sources.yaml"
+        cfg.write_text("sources: {}\n", encoding="utf-8")
+        with patch.dict(sys.modules, {"yaml": None}):
+            code = _run_cli(["dict-build", "--lang", "en", "--config", str(cfg),
+                             "--output", str(tmp_path / "en.normdict.json")])
+        err = capsys.readouterr().err
+        assert code == 2 and "--config requires pyyaml" in err.lower()
+        assert "mlnorm[yaml]" in err and "Traceback" not in err
+        assert not (tmp_path / "en.normdict.json").exists()
+
+    def test_llm_extras_declare_pyyaml_with_the_yaml_extra_range(self):
+        from pathlib import Path
+        pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        if not pyproject.is_file():
+            pytest.skip("needs the source tree's pyproject.toml")
+        try:
+            import tomllib
+        except ImportError:          # Python < 3.11
+            tomllib = pytest.importorskip("tomli", reason="needs tomli on Python < 3.11")
+        extras = tomllib.loads(pyproject.read_text(encoding="utf-8"))[
+            "project"]["optional-dependencies"]
+
+        def pyyaml(extra):
+            return [r.replace(" ", "").lower() for r in extras[extra]
+                    if r.replace(" ", "").lower().startswith("pyyaml")]
+
+        assert len(pyyaml("yaml")) == 1
+        for extra in ("llm", "llm-huggingface"):
+            assert pyyaml(extra) == pyyaml("yaml"), extra

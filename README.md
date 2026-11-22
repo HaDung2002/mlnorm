@@ -47,10 +47,10 @@ The core package depends only on `huggingface_hub` and runs the MFR and Cascade 
 | Extra | Adds |
 |-------|------|
 | `ufal` | UFAL ByT5 backend (PyTorch, Transformers) |
-| `llm` | LLM backend for OpenAI-compatible APIs |
-| `llm-huggingface` | LLM backend running Hugging Face models in-process |
+| `llm` | LLM backend for OpenAI-compatible APIs, with PyYAML for `--backend-config` |
+| `llm-huggingface` | LLM backend running Hugging Face models in-process, with PyYAML for `--backend-config` |
 | `auto` | Language detection for `lang="auto"` (langdetect) |
-| `yaml` | YAML configuration files (`--backend-config`) |
+| `yaml` | YAML configuration files (`--backend-config`, `dict-build --config`) without an LLM extra |
 | `eval` | sacrebleu chrF in evaluation |
 | `thai`, `japanese`, `japanese-sudachi` | Segmenters for raw Thai and Japanese text |
 | `all` | `ufal`, `llm`, `auto`, `thai`, `japanese`, plus accelerate |
@@ -101,13 +101,13 @@ mlnorm normalize --lang en --backend mfr --backend-config mfr.yaml --input posts
 # want to go?
 ```
 
-`--backend-config` reads YAML, which needs PyYAML (the `yaml` extra; `huggingface_hub`, a core dependency, currently installs it too). `mlnorm --help` lists the other commands: `normalize-tokens` and `normalize-dataset` for pre-tokenized data and datasets, `evaluate` and `compare` for scoring, `dict-build`, `dict-verify` and `mfr-build` for dictionaries, and `download` and `resources` for managed resources.
+`--backend-config` reads YAML, which needs PyYAML: the `llm` and `llm-huggingface` extras install it, and for other backends the `yaml` extra does (`huggingface_hub`, a core dependency, currently installs it too). `mlnorm --help` lists the other commands: `normalize-tokens` and `normalize-dataset` for pre-tokenized data and datasets, `evaluate` and `compare` for scoring, `dict-build`, `dict-verify` and `mfr-build` for dictionaries, and `download` and `resources` for managed resources.
 
 ## Backends and resources
 
 - **MFR** (core). Most-frequent-replacement lookup in a normalization dictionary (`*.normdict.json`), set with `normdict_paths` or `normdict_dir`. An explicitly configured path always takes precedence over a downloaded resource. Build dictionaries with `mlnorm dict-build` and check them with `mlnorm dict-verify --strict`.
 - **UFAL** (`ufal` extra). ByT5 checkpoints listed under [Language profiles](#language-profiles), with their verification status, at pinned revisions, downloaded from the Hugging Face Hub on first use and cached. To run offline, fetch them first, e.g. `mlnorm download --backend ufal --lang en`.
-- **LLM** (`llm` extra). OpenAI-compatible chat APIs, including local servers. The configuration names `provider` and `model`. The default token mode answers each token slot by address and fails a run with unanswered slots rather than copying them; it needs the model's `context_window_tokens` and `max_output_tokens` (the `huggingface` provider reads them from the model), checked before any input is read. `mode: string` (whole-sentence rewrite) is opt-in. The API key comes from the provider's environment variable (e.g. `OPENAI_API_KEY`) or an `api_key_file`; never commit a key. The CLI takes LLM settings through `--backend-config` (also needs the `yaml` extra).
+- **LLM** (`llm` extra). OpenAI-compatible chat APIs, including local servers. The configuration names `provider` and `model`. The default token mode answers each token slot by address and fails a run with unanswered slots rather than copying them; it needs the model's `context_window_tokens` and `max_output_tokens` (the `huggingface` provider reads them from the model), checked before any input is read. `mode: string` (whole-sentence rewrite) is opt-in. The API key comes from the provider's environment variable (e.g. `OPENAI_API_KEY`) or an `api_key_file`; never commit a key. The CLI takes LLM settings through `--backend-config`; the `llm` extra installs the PyYAML it reads with, so no separate `yaml` extra is needed.
 - **Cascade** (core). Runs backends in order, e.g. a confident MFR lookup first and another backend for the rest.
 
 Network access for resources follows `MLNORM_NETWORK_POLICY`: `auto` (default) downloads on demand, `explicit` allows only explicit downloads such as `mlnorm download`, and `offline` never uses the network. `MLNORM_RESOURCES_DIR` sets where resources are stored (default: the Hugging Face cache); `mlnorm resources list` shows what is installed.

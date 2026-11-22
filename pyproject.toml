@@ -38,13 +38,17 @@ ufal = [
     "huggingface_hub>=0.14",
     "safetensors>=0.3",
 ]
+# The LLM extras carry PyYAML because the CLI takes LLM settings only through
+# --backend-config, a YAML file. Keep the range in step with the yaml extra.
 llm = [
     "openai>=1.0",
+    "pyyaml>=5.4",
 ]
 llm-huggingface = [
     "transformers>=4.20",
     "torch>=1.13",
     "accelerate>=0.20",
+    "pyyaml>=5.4",
 ]
 eval = [
     "sacrebleu>=2.0",
