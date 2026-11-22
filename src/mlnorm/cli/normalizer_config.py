@@ -318,6 +318,47 @@ def validate_config(config: NormalizerConfig) -> None:
 # Factory
 # ---------------------------------------------------------------------------
 
+def load_yaml_file(path: str, flag: str):
+    """
+    Read the YAML file given with *flag*, reporting a problem by *flag*.
+
+    Raises:
+        ImportError: PyYAML is not installed (names the extra).
+        ValueError: The file cannot be read, is not UTF-8, or is not valid
+            YAML. The message names only the flag, the path and the line and
+            column of a syntax error — never the parser's own description,
+            which can quote the file (an alias or tag name, a character) and
+            the file may hold a credential. The YAML exception is not chained
+            for the same reason.
+    """
+    try:
+        import yaml
+    except ImportError:
+        raise ImportError(
+            f"{flag} requires pyyaml. Install it with: pip install mlnorm[yaml]"
+        ) from None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except OSError as exc:
+        raise ValueError(
+            f"{flag} '{path}' cannot be read: {exc.strerror or exc}"
+        ) from None
+    except UnicodeDecodeError:
+        raise ValueError(f"{flag} '{path}' is not UTF-8 text") from None
+    try:
+        return yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        where = (f" at line {mark.line + 1}, column {mark.column + 1}"
+                 if mark is not None else "")
+        raise ValueError(
+            f"{flag} '{path}' is not valid YAML{where} (the parser's details "
+            f"are not shown: they can quote the file, which may hold a "
+            f"credential)"
+        ) from None
+
+
 def build_normalizer(
     config: NormalizerConfig,
     *,
@@ -369,15 +410,7 @@ def build_normalizer(
     # Load backend config YAML
     backend_config = None
     if config.backend_config_path:
-        try:
-            import yaml
-        except ImportError:
-            raise ImportError(
-                "--backend-config requires pyyaml. "
-                "Install it with: pip install mlnorm[yaml]"
-            )
-        with open(config.backend_config_path, "r", encoding="utf-8") as f:
-            backend_config = yaml.safe_load(f)
+        backend_config = load_yaml_file(config.backend_config_path, "--backend-config")
 
         # Validate YAML root is a mapping
         if backend_config is not None and not isinstance(backend_config, dict):
@@ -441,3 +474,17 @@ def build_normalizer(
                                       force_token_mode=force_token_mode)
 
     return normalizer
+
+
+def resource_error(exc: BaseException):
+    """
+    The message to print for a resource a backend could not load when it
+    first needed it — a dictionary or checkpoint that is missing, or a
+    dictionary its policy refuses — or None for any other exception, which
+    the command lets propagate. Loading stays lazy: a resource is only
+    needed (and only reported) once the backend is asked to use it.
+    """
+    from mlnorm.dict_provenance import ContaminatedArtifactError
+    if isinstance(exc, (FileNotFoundError, ContaminatedArtifactError)):
+        return str(exc)
+    return None

@@ -104,8 +104,10 @@ def _add_normalize_tokens_args(parser: argparse.ArgumentParser) -> None:
                              "default; changes no request or output. LLM "
                              "backend with provider openai/local only. The "
                              "trace holds corpus text and model output; it "
-                             "never holds credentials. Inspect with "
-                             "scripts/inspect_llm_trace.py.")
+                             "never holds credentials. It holds trace.json "
+                             "(header) and events.jsonl (one JSON event per "
+                             "line): read them directly, or with "
+                             "mlnorm.llm_trace.load_trace().")
     parser.add_argument("--checkpoint", type=str, default=None,
                         help="Single-file mode: append every finished batch's "
                              "final tokens to this NEW checkpoint file, bound "

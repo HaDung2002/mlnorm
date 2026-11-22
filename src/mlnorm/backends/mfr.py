@@ -250,11 +250,14 @@ class MfrBackend(Backend):
             return "table", bundled
 
         raise FileNotFoundError(
-            f"No MFR table or NormDict found for language '{lang}'. "
-            f"Provide normdict_dir/normdict_paths or table_dir/table_paths "
-            f"in backend config, or build a dictionary with: "
-            f"mlnorm dict-build --lang {lang} --data-dir /path/to/data "
-            f"--output {lang}.normdict.json"
+            f"No MFR table or NormDict found for language '{lang}'. Point the "
+            f"backend at your own dictionary with normdict_paths or "
+            f"normdict_dir (or table_paths/table_dir) in its configuration; "
+            f"build one from annotated .norm data with: mlnorm dict-build "
+            f"--lang {lang} --sources multilexnorm --train /path/to/train.norm "
+            f"--output {lang}.normdict.json (or --data-dir DIR holding "
+            f"{lang}/train.norm); or download the released dictionaries with: "
+            f"mlnorm download --resource normdict"
         )
 
     def _resolve_table_path(self, lang: str) -> str:
@@ -343,9 +346,9 @@ class MfrBackend(Backend):
                 f"{observation_policy or 'unrecorded'}, but this run requires "
                 f"{required}: some of its mappings may be one half of a merge "
                 f"that is only valid next to its neighbour. Build a new "
-                f"artifact (mlnorm dict-build --observation-policy {required}, "
-                f"or scripts/rebuild_normdicts.py --observation-policy "
-                f"{required}) and point the backend at it."
+                f"artifact with: mlnorm dict-build --observation-policy "
+                f"{required} (with its --sources and data), and point the "
+                f"backend at it."
             )
 
         # Commit: from here on the load has succeeded.

@@ -22,7 +22,7 @@ from mlnorm.dict_provenance import (
     SourceFileRecord,
     chain_observation_policy,
 )
-from mlnorm.dict_sources.observation_policy import POLICY_CONTEXT_FREE
+from mlnorm.dict_sources.observation_policy import POLICY_CONTEXT_FREE, POLICY_INDEPENDENT
 from mlnorm.dict_sources.base import DictSource
 from mlnorm.dict_sources.multilexnorm import MultiLexNormSource
 from mlnorm.dict_sources.wortschatz import WortschatzFreqSource
@@ -163,7 +163,10 @@ def build_dict(
                 f"base built under {base_policy or 'an unrecorded policy'}: the "
                 f"base's counts include observations that {POLICY_CONTEXT_FREE} "
                 f"withholds, and an incremental build cannot subtract them. "
-                f"Rebuild from the sources without --base."
+                f"Either rebuild from the sources without --base (to get "
+                f"{POLICY_CONTEXT_FREE}), or keep the base's build by choosing "
+                f"--observation-policy {POLICY_INDEPENDENT} "
+                f"(observation_policy={POLICY_INDEPENDENT!r}) for this build."
             )
 
     # Build on a private copy. Sources are read lazily during the merge, so a

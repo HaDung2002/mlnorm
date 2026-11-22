@@ -62,6 +62,8 @@ The core package depends only on `huggingface_hub` and runs the MFR and Cascade 
 
 **Upgrading LLM configurations.** The LLM backend now needs `provider` and `model` in its configuration and runs in token mode unless `mode: string` is set, so its limits (`context_window_tokens`, `max_output_tokens`) are required too, except with the `huggingface` provider. A `normalize-tokens` checkpoint written with a configuration that left out `mode` recorded `mode: string` and does not resume under the new default; add `mode: string` to that configuration to resume it (`normalize-tokens` uses the token protocol either way), or start a new run with a new checkpoint path.
 
+**Upgrading `dict-build` commands.** `dict-build` now builds under `--observation-policy context_free_v1` by default when the sources are given as flags; pass `--observation-policy independent` to keep the old rules, for example to extend a `--base` built that way. A `--config` file sets each source's settings itself: its `multilexnorm` source still defaults to `observation_policy: independent`, so set `observation_policy: context_free_v1` there to get the new default. A `--base` path that does not exist is an error. Without `--sources` it uses only the sources whose input you give (`--data-dir`/`--train`, `--wortschatz-dir`, `--hunspell-dir`, `--user-lexicon`, `--llm-dict-dir`/`--llm-dict`), and an input path that does not exist is an error.
+
 ## Quick start (offline)
 
 This example uses the MFR backend, which normalizes by dictionary lookup. It needs no network access, model or extra: build a small dictionary from MultiLexNorm-format data — one `raw<TAB>normalized` pair per line, a blank line between sentences — and normalize with it.

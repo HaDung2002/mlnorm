@@ -12,6 +12,7 @@ from mlnorm.cli.normalizer_config import (
     add_normalizer_arguments,
     build_normalizer,
     load_normalizer_config,
+    resource_error,
 )
 
 
@@ -135,6 +136,14 @@ def _run_normalize(args: argparse.Namespace) -> None:
                 if result.lang:
                     resolved_langs.add(result.lang)
                 _write(result)
+    except Exception as exc:                                  # noqa: BLE001
+        # A dictionary or checkpoint the backend could not load when it first
+        # needed it: one line naming it and what to do, not a traceback.
+        message = resource_error(exc)
+        if message is None:
+            raise
+        print(f"error: {message}", file=sys.stderr)
+        sys.exit(1)
     finally:
         if out_file is not sys.stdout:
             out_file.close()

@@ -14,18 +14,34 @@ def _add_dict_build_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--all-langs", action="store_true",
                         help="Build dictionaries for all languages with available data.")
     parser.add_argument("--sources", type=str, default=None,
-                        help="Comma-separated list of source names to use "
-                             "(default: all available). "
-                             "Available: multilexnorm, wortschatz, user_lexicon, "
-                             "hunspell, llm_generated")
+                        help="Comma-separated list of source names to use: "
+                             "multilexnorm, wortschatz, user_lexicon, hunspell, "
+                             "llm_generated. Default: the sources whose input "
+                             "is given — multilexnorm with --data-dir/--train, "
+                             "wortschatz with --wortschatz-dir, user_lexicon "
+                             "with --user-lexicon, hunspell with --hunspell-dir, "
+                             "llm_generated with --llm-dict-dir/--llm-dict. A "
+                             "source named here without its directory uses the "
+                             "installed resource (see mlnorm download).")
     parser.add_argument("--config", type=str, default=None,
-                        help="Path to YAML config file for source settings")
+                        help="Path to YAML config file for source settings; "
+                             "used instead of the source flags. Each source's "
+                             "settings come from the file: the multilexnorm "
+                             "source's observation_policy defaults to "
+                             "'independent' there, so set it in the file.")
     parser.add_argument("--output", type=str, default=None,
                         help="Output file path (.normdict.json). "
                              "For --all-langs, treated as output directory.")
     parser.add_argument("--base", type=str, default=None,
-                        help="Path to existing .normdict.json to merge into "
-                             "(for incremental builds)")
+                        help="Existing .normdict.json to merge into (for "
+                             "incremental builds), or a directory of "
+                             "{lang}.normdict.json files; a path that does not "
+                             "exist is an error. A base with entries "
+                             "must have been built under the same "
+                             "--observation-policy: under the default "
+                             "context_free_v1, rebuild from the sources without "
+                             "--base, or keep the base's build with "
+                             "--observation-policy independent.")
     parser.add_argument("--conflict", type=str, default="weighted",
                         choices=["weighted", "tier_priority"],
                         help="Conflict resolution strategy (default: weighted)")
@@ -56,16 +72,18 @@ def _add_dict_build_args(parser: argparse.ArgumentParser) -> None:
                         help="How to read .norm lines with no target column: treat "
                              "them as unlabelled (default), as identity pairs, or "
                              "as a format error.")
-    parser.add_argument("--observation-policy", type=str, default="independent",
+    parser.add_argument("--observation-policy", type=str, default="context_free_v1",
                         choices=["independent", "context_free_v1"],
                         help="Which gold observations may become lookup rules. "
-                             "'independent' (default) reads every labelled line on "
-                             "its own. 'context_free_v1' withholds observations "
+                             "'context_free_v1' (default) withholds observations "
                              "whose meaning depends on a neighbouring slot — "
                              "merge-like head/tail groups and unpaired empty "
-                             "targets — and records each in the build provenance. "
-                             "Use it for dictionaries that normalize one slot at a "
-                             "time, e.g. alignment-preserving UD/POS runs.")
+                             "targets — and records each in the build provenance, "
+                             "so every rule holds for one slot on its own. "
+                             "'independent' reads every labelled line on its "
+                             "own, merge halves included; choose it explicitly, "
+                             "e.g. to extend a base built that way. Applies to "
+                             "builds from the source flags, not to --config.")
     parser.add_argument("--allow-dirty-base", action="store_true",
                         help="Allow --base to point at a dictionary whose build "
                              "provenance is missing or failing. Merging only adds "
@@ -76,13 +94,14 @@ def _add_dict_build_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--user-lexicon", type=str, default=None,
                         help="Path to user lexicon file (TSV or JSON)")
     parser.add_argument("--wortschatz-dir", type=str, default=None,
-                        help="Wortschatz root directory (default: bundled resources)")
+                        help="Wortschatz root directory; adds the wortschatz "
+                             "source")
     parser.add_argument("--hunspell-dir", type=str, default=None,
                         help="Hunspell root directory containing {lang}/{lang}.dic "
-                             "files (default: bundled resources/hunspell/)")
+                             "files; adds the hunspell source")
     parser.add_argument("--llm-dict-dir", type=str, default=None,
-                        help="Directory containing LLM-generated {lang}.jsonl files "
-                             "(default: bundled resources/dict/)")
+                        help="Directory containing LLM-generated {lang}.jsonl "
+                             "files; adds the llm_generated source")
     parser.add_argument("--llm-dict", type=str, default=None,
                         help="Explicit path to LLM-generated JSONL file "
                              "(requires --lang)")
@@ -101,17 +120,23 @@ def _run_dict_build(args: argparse.Namespace) -> None:
     from mlnorm.dict_sources.hunspell_vocab import HunspellVocabSource
     from mlnorm.dict_sources.llm_generated import LlmGeneratedSource
 
+    # A --base that does not exist is a mistyped path, never "no base".
+    if args.base and not os.path.exists(args.base):
+        print(f"error: --base '{args.base}' does not exist", file=sys.stderr)
+        sys.exit(2)
+
     # --config takes priority: if provided, use it exclusively.
     if args.config:
+        from mlnorm.cli.normalizer_config import load_yaml_file
         try:
-            import yaml
-        except ImportError:
-            raise ImportError(
-                "--config requires pyyaml. "
-                "Install it with: pip install mlnorm[yaml]"
-            )
-        with open(args.config, "r", encoding="utf-8") as f:
-            config = yaml.safe_load(f)
+            config = load_yaml_file(args.config, "--config")
+        except (ImportError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(2)
+        problem = _config_structure_problem(config)
+        if problem:
+            print(f"error: --config '{args.config}' {problem}", file=sys.stderr)
+            sys.exit(2)
         from mlnorm.dict_build import build_dict_from_config
 
         if args.all_langs:
@@ -133,11 +158,39 @@ def _run_dict_build(args: argparse.Namespace) -> None:
         _save_dict(nd, args)
         return
 
-    # Determine which sources to use
-    requested = (
-        args.sources.split(",") if args.sources
-        else list_source_names()
-    )
+    # Every input named on the command line must exist: a missing one is a
+    # mistyped path, not an empty source to skip.
+    for flag, paths in (("--data-dir", [args.data_dir]), ("--train", args.train or []),
+                        ("--user-lexicon", [args.user_lexicon]),
+                        ("--wortschatz-dir", [args.wortschatz_dir]),
+                        ("--hunspell-dir", [args.hunspell_dir]),
+                        ("--llm-dict-dir", [args.llm_dict_dir]),
+                        ("--llm-dict", [args.llm_dict])):
+        for path in paths:
+            if path and not os.path.exists(path):
+                print(f"error: {flag} '{path}' does not exist", file=sys.stderr)
+                sys.exit(2)
+
+    # Which sources: the ones named in --sources, else the ones whose input
+    # was given. No source is added on its own: a vocabulary source without a
+    # directory looks up — and under the "auto" network policy downloads — an
+    # installed resource the caller did not ask for.
+    known = list_source_names()
+    if args.sources:
+        requested = [s.strip() for s in args.sources.split(",") if s.strip()]
+        unknown = sorted(set(requested) - set(known))
+        if unknown:
+            print(f"error: --sources names unknown source(s): {', '.join(unknown)}; "
+                  f"choose from: {', '.join(known)}", file=sys.stderr)
+            sys.exit(2)
+    else:
+        requested = [name for name, given in (
+            ("multilexnorm", args.data_dir or args.train),
+            ("wortschatz", args.wortschatz_dir),
+            ("user_lexicon", args.user_lexicon),
+            ("hunspell", args.hunspell_dir),
+            ("llm_generated", args.llm_dict_dir or args.llm_dict),
+        ) if given]
 
     # Build source instances from CLI args
     sources = []
@@ -188,7 +241,8 @@ def _run_dict_build(args: argparse.Namespace) -> None:
         ws_kwargs = {}
         if args.wortschatz_dir:
             ws_kwargs["wortschatz_dir"] = args.wortschatz_dir
-        sources.append(WortschatzFreqSource(**ws_kwargs))
+        sources.append(_make_source(WortschatzFreqSource, ws_kwargs,
+                                    "wortschatz", "--wortschatz-dir"))
 
     if "user_lexicon" in requested:
         if args.user_lexicon and args.lang:
@@ -208,7 +262,8 @@ def _run_dict_build(args: argparse.Namespace) -> None:
         hs_kwargs = {}
         if args.hunspell_dir:
             hs_kwargs["hunspell_dir"] = args.hunspell_dir
-        sources.append(HunspellVocabSource(**hs_kwargs))
+        sources.append(_make_source(HunspellVocabSource, hs_kwargs,
+                                    "hunspell", "--hunspell-dir"))
 
     if "llm_generated" in requested:
         lg_kwargs = {}
@@ -216,18 +271,35 @@ def _run_dict_build(args: argparse.Namespace) -> None:
             lg_kwargs["dict_dir"] = args.llm_dict_dir
         if args.llm_dict and args.lang:
             lg_kwargs["paths"] = {args.lang: args.llm_dict}
-        sources.append(LlmGeneratedSource(**lg_kwargs))
+        sources.append(_make_source(LlmGeneratedSource, lg_kwargs,
+                                    "llm_generated", "--llm-dict-dir or --llm-dict"))
 
     if not sources:
-        print("error: no sources configured. Provide --data-dir, --train, "
-              "--user-lexicon, or --config.", file=sys.stderr)
+        print("error: no sources configured. Provide --data-dir or --train "
+              "(MultiLexNorm), --wortschatz-dir, --hunspell-dir, --user-lexicon, "
+              "--llm-dict-dir/--llm-dict, or --config.", file=sys.stderr)
         sys.exit(2)
+    if not any(s.name in ("wortschatz", "hunspell") for s in sources):
+        print("note: no vocabulary source (Wortschatz or Hunspell); the "
+              "dictionary's known words come only from its normalization "
+              "targets. Add --wortschatz-dir DIR or --hunspell-dir DIR to "
+              "include one.", file=sys.stderr)
 
     # Determine languages to build
+    if args.all_langs and args.output and os.path.exists(args.output) \
+            and not os.path.isdir(args.output):
+        print(f"error: --output '{args.output}' must be a directory with "
+              f"--all-langs (it is a file)", file=sys.stderr)
+        sys.exit(2)
     if args.all_langs:
         all_langs: set[str] = set()
         for s in sources:
-            all_langs.update(s.available_languages())
+            try:
+                all_langs.update(s.available_languages())
+            except OSError as exc:
+                print(f"error: cannot list the languages of source "
+                      f"'{s.name}': {exc}", file=sys.stderr)
+                sys.exit(1)
         langs = sorted(all_langs)
     elif args.lang:
         langs = [args.lang]
@@ -247,15 +319,54 @@ def _run_dict_build(args: argparse.Namespace) -> None:
         except (ContaminatedArtifactError, MaskedDataError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             sys.exit(1)
+        except (OSError, UnicodeError) as exc:
+            # A missing or unreadable file of a given source (e.g. a --train
+            # path): the build fails for that reason, not with a traceback.
+            print(f"error: {lang}: could not read a source: {exc}", file=sys.stderr)
+            sys.exit(1)
 
         if not nd.entries and not nd.known_words:
+            if not args.all_langs:
+                # The one language asked for got nothing: a failed build,
+                # not a skipped one (nothing would be written).
+                print(f"error: {lang}: the given sources hold no data for this "
+                      f"language ({', '.join(s.name for s in sources)}); check "
+                      f"--data-dir/--train and the vocabulary directories.",
+                      file=sys.stderr)
+                sys.exit(1)
             print(f"  {lang}: no data found, skipping.")
             continue
 
-        _save_dict(nd, args, lang=lang, multi=len(langs) > 1)
+        # --all-langs writes DIR/{lang}.normdict.json however many languages
+        # it finds; only a single --lang build writes --output as a file.
+        _save_dict(nd, args, lang=lang, multi=args.all_langs)
 
     if len(langs) > 1:
         print(f"\nDone. Built dictionaries for {len(langs)} language(s).")
+
+
+def _config_structure_problem(config) -> Optional[str]:
+    """What is wrong with the shape of a --config file, if anything."""
+    if not isinstance(config, dict):
+        return f"must contain a YAML mapping (got {type(config).__name__})"
+    sources = config.get("sources", {})
+    if not isinstance(sources, dict):
+        return f"'sources' must be a mapping of source names (got {type(sources).__name__})"
+    for name, cfg in sources.items():
+        if not isinstance(cfg, dict):
+            return (f"'sources.{name}' must be a mapping of that source's "
+                    f"settings (got {type(cfg).__name__})")
+    return None
+
+
+def _make_source(cls, kwargs: dict, name: str, flag: str):
+    """Build a vocabulary source; an unavailable resource is a CLI error."""
+    try:
+        return cls(**kwargs)
+    except OSError as exc:
+        print(f"error: source '{name}' is not available: {exc}. Pass {flag} "
+              f"to use your own files.", file=sys.stderr)
+        sys.exit(2)
 
 
 def _load_base(args: argparse.Namespace, lang: str) -> Optional["NormDict"]:
@@ -267,8 +378,16 @@ def _load_base(args: argparse.Namespace, lang: str) -> Optional["NormDict"]:
     base_path = args.base
     if os.path.isdir(args.base):
         base_path = os.path.join(args.base, f"{lang}.normdict.json")
-    if not os.path.isfile(base_path):
-        return None
+        if not os.path.isfile(base_path):
+            if getattr(args, "all_langs", False):
+                # A directory of bases need not cover every language found.
+                print(f"note: --base directory '{args.base}' has no "
+                      f"{lang}.normdict.json; {lang} is built from the sources "
+                      f"only.", file=sys.stderr)
+                return None
+            print(f"error: --base directory '{args.base}' has no "
+                  f"{lang}.normdict.json", file=sys.stderr)
+            sys.exit(2)
     return NormDict.load(base_path)
 
 

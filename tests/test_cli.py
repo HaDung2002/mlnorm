@@ -1011,3 +1011,187 @@ class TestGoldGuardCLI:
             cli.main()
         assert exc.value.code == 2
         assert "not found" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Configuration and resource errors: short messages, before the input is read
+# ---------------------------------------------------------------------------
+
+def _run_cli(argv):
+    try:
+        cli.main(argv)
+    except SystemExit as exc:
+        return exc.code
+    return 0
+
+
+class TestCliConfigurationErrors:
+    SECRET = "sk-THIS-MUST-NOT-BE-PRINTED"
+
+    def test_missing_backend_config_file(self, tmp_path, capsys):
+        code = _run_cli(["normalize", "--lang", "en", "--backend", "mfr",
+                         "--backend-config", str(tmp_path / "none.yaml"),
+                         "--input", str(tmp_path / "never-read.txt")])
+        err = capsys.readouterr().err
+        assert code == 2 and "--backend-config" in err and "cannot be read" in err
+        assert "Traceback" not in err
+
+    def test_invalid_yaml_is_reported_by_position_without_its_text(self, tmp_path, capsys):
+        path = tmp_path / "llm.yaml"
+        path.write_text(f"api_key: {self.SECRET}\nmodel: [unclosed\n", encoding="utf-8")
+        code = _run_cli(["normalize", "--lang", "en", "--backend", "llm",
+                         "--backend-config", str(path),
+                         "--input", str(tmp_path / "never-read.txt")])
+        err = capsys.readouterr().err
+        assert code == 2 and "is not valid YAML at line" in err
+        assert self.SECRET not in err and "Traceback" not in err
+
+    def test_yaml_error_carries_no_chained_parser_exception(self, tmp_path):
+        path = tmp_path / "llm.yaml"
+        path.write_text(f"api_key: {self.SECRET}\nmodel: [unclosed\n", encoding="utf-8")
+        cfg = NormalizerConfig(lang="en", backend="llm", backend_config_path=str(path))
+        with pytest.raises(ValueError) as exc:
+            build_normalizer(cfg)
+        assert self.SECRET not in str(exc.value)
+        assert exc.value.__cause__ is None and exc.value.__suppress_context__
+
+    def test_unknown_language_is_refused_before_reading_tokenized_input(
+            self, tmp_path, capsys):
+        code = _run_cli(["normalize-tokens", "--lang", "xx", "--backend", "mfr",
+                         "--input", str(tmp_path / "never-read.jsonl"),
+                         "--output", str(tmp_path / "out.jsonl")])
+        err = capsys.readouterr().err
+        assert code == 2 and "Unsupported language 'xx'" in err
+        assert not (tmp_path / "out.jsonl").exists()
+
+    def test_language_the_backend_does_not_support_is_a_preflight_error(self):
+        class EnglishOnly:
+            name = "english-only"
+            capabilities = type("Caps", (), {"languages": frozenset({"en"})})()
+
+            def supports(self, lang):
+                return lang in self.capabilities.languages
+
+            def check_requirements(self):
+                pass
+
+        nz = nz_module.Normalizer(lang="vi", backend="mfr")
+        nz._backend = EnglishOnly()
+        with pytest.raises(ValueError, match="does not support language 'vi'"):
+            nz.check_requirements(input_is_tokenized=True)
+        nz.check_requirements(lang="en", input_is_tokenized=True)
+
+    @pytest.mark.parametrize("command", ["normalize", "normalize-dataset"])
+    def test_missing_dictionary_is_reported_when_first_needed(
+            self, tmp_path, monkeypatch, capsys, command):
+        monkeypatch.setenv("MLNORM_NETWORK_POLICY", "offline")
+        monkeypatch.setenv("MLNORM_RESOURCES_DIR", str(tmp_path / "empty-resources"))
+        if command == "normalize":
+            (tmp_path / "in.txt").write_text("u ok\n", encoding="utf-8")
+            io = ["--input", str(tmp_path / "in.txt")]
+        else:
+            (tmp_path / "in").mkdir()
+            (tmp_path / "in" / "a.txt").write_text("u ok\n", encoding="utf-8")
+            io = ["--input-dir", str(tmp_path / "in"), "--output-dir",
+                  str(tmp_path / "out"), "--file-format", "text"]
+        code = _run_cli([command, "--lang", "en", "--backend", "mfr", *io])
+        err = capsys.readouterr().err
+        assert code == 1 and "No MFR table or NormDict found for language 'en'" in err
+        assert "Traceback" not in err
+
+    def test_blank_input_needs_no_dictionary(self, tmp_path, monkeypatch, capsys):
+        # Resources load when the backend first needs them: never, here.
+        monkeypatch.setenv("MLNORM_NETWORK_POLICY", "offline")
+        monkeypatch.setenv("MLNORM_RESOURCES_DIR", str(tmp_path / "empty-resources"))
+        (tmp_path / "in.txt").write_text("\n\n", encoding="utf-8")
+        out = tmp_path / "out.txt"
+        code = _run_cli(["normalize", "--lang", "en", "--backend", "mfr",
+                         "--input", str(tmp_path / "in.txt"), "--output", str(out)])
+        assert code == 0 and out.read_text(encoding="utf-8") == "\n\n"
+
+    def test_cascade_does_not_load_a_stage_it_does_not_reach(self, tmp_path, capsys):
+        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[ufal]'")
+        import json as _json
+        table_dir = tmp_path / "tbl"
+        table_dir.mkdir()
+        (table_dir / "mfr_en.json").write_text(_json.dumps({"u": ["you", 9, 10]}),
+                                               encoding="utf-8")
+        cfg = tmp_path / "cascade.json"
+        cfg.write_text(_json.dumps({"stages": [
+            {"name": "mfr", "min_confidence": 0.5, "table_dir": str(table_dir)},
+            # Never reached for "u": its missing checkpoint must not matter.
+            {"name": "ufal", "model_map": {"en": str(tmp_path / "missing-ckpt")}},
+        ]}), encoding="utf-8")
+        (tmp_path / "in.txt").write_text("u\n", encoding="utf-8")
+        out = tmp_path / "out.txt"
+        code = _run_cli(["normalize", "--lang", "en", "--backend", "cascade",
+                         "--backend-config", str(cfg), "--input",
+                         str(tmp_path / "in.txt"), "--output", str(out)])
+        assert code == 0, capsys.readouterr().err
+        assert out.read_text(encoding="utf-8") == "you\n"
+
+    @pytest.mark.parametrize("command", ["normalize", "dict-build"])
+    def test_yaml_error_never_quotes_the_file(self, tmp_path, capsys, command):
+        # An undefined alias is named in the parser's own message.
+        path = tmp_path / "cfg.yaml"
+        path.write_text(f"model: *{self.SECRET.replace('-', '_')}\n", encoding="utf-8")
+        if command == "normalize":
+            argv = ["normalize", "--lang", "en", "--backend", "llm",
+                    "--backend-config", str(path), "--input", str(tmp_path / "x.txt")]
+        else:
+            argv = ["dict-build", "--lang", "en", "--config", str(path)]
+        code = _run_cli(argv)
+        err = capsys.readouterr().err
+        assert code == 2 and "is not valid YAML at line 1" in err
+        assert self.SECRET.replace("-", "_") not in err and "Traceback" not in err
+
+    @pytest.mark.parametrize("content, says", [
+        ("[]\n", "must contain a YAML mapping (got list)"),
+        ("", "must contain a YAML mapping (got NoneType)"),
+        ("sources: [multilexnorm]\n", "'sources' must be a mapping"),
+        ("sources:\n  multilexnorm: true\n", "'sources.multilexnorm' must be a mapping"),
+    ], ids=["list-root", "empty", "sources-list", "source-not-mapping"])
+    def test_dict_build_config_shape_is_checked_first(self, tmp_path, capsys,
+                                                      content, says):
+        path = tmp_path / "build.yaml"
+        path.write_text(content, encoding="utf-8")
+        code = _run_cli(["dict-build", "--lang", "en", "--config", str(path)])
+        err = capsys.readouterr().err
+        assert code == 2 and says in err and "Traceback" not in err
+
+    @pytest.mark.parametrize("token_level", [True, False], ids=["token-level", "raw-text"])
+    def test_tokenized_conllu_needs_no_segmenter(self, tmp_path, capsys, token_level):
+        import json as _json
+        table_dir = tmp_path / "tbl"
+        table_dir.mkdir()
+        (table_dir / "mfr_th.json").write_text(_json.dumps({"ครับ": ["ครับ", 1, 1]}),
+                                               encoding="utf-8")
+        cfg = tmp_path / "mfr.json"
+        cfg.write_text(_json.dumps({"table_dir": str(table_dir)}), encoding="utf-8")
+        data = tmp_path / "in"
+        data.mkdir()
+        (data / "a.conllu").write_text(
+            "# text = สวัสดี ครับ\n1\tสวัสดี\t_\t_\t_\t_\t_\t_\t_\t_\n"
+            "2\tครับ\t_\t_\t_\t_\t_\t_\t_\t_\n\n", encoding="utf-8")
+        argv = ["normalize-dataset", "--lang", "th", "--backend", "mfr",
+                "--backend-config", str(cfg), "--input-dir", str(data),
+                "--output-dir", str(tmp_path / "out"), "--file-format", "conllu"]
+        if token_level:
+            argv.append("--token-level")
+        with patch.dict(sys.modules, {"pythainlp": None, "pythainlp.tokenize": None}):
+            code = _run_cli(argv)
+        err = capsys.readouterr().err
+        if token_level:      # pre-tokenized FORMs: no segmenter is ever run
+            assert code == 0 and (tmp_path / "out" / "a.conllu").exists()
+        else:                # raw text still needs it, and says which extra
+            assert code == 2 and "mlnorm[thai]" in err
+
+
+def test_trace_help_points_at_the_package_not_a_checkout_script():
+    import mlnorm.llm_trace as llm_trace
+    parser = argparse.ArgumentParser()
+    _cmd_tokens._add_normalize_tokens_args(parser)
+    [action] = [a for a in parser._actions if "--llm-trace-dir" in a.option_strings]
+    assert "scripts/" not in action.help
+    assert "mlnorm.llm_trace.load_trace()" in action.help
+    assert callable(llm_trace.load_trace)

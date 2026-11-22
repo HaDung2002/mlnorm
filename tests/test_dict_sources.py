@@ -710,3 +710,190 @@ def test_llm_empty_file_list_for_a_named_language_is_respected(tmp_path, no_reso
     assert list(source.iter_entries("en")) == []                 # en is named: no fallback
     assert [e.raw for e in source.iter_entries("de")] == ["hallo"]
     assert no_resource_lookup == []
+
+
+# ---------------------------------------------------------------------------
+# dict-build CLI: the sources follow the inputs given
+# ---------------------------------------------------------------------------
+
+def _dict_build(argv, capsys):
+    from mlnorm.cli import main
+    try:
+        main(["dict-build", *argv])
+        code = 0
+    except SystemExit as exc:
+        code = exc.code
+    return code, capsys.readouterr().err
+
+
+def _sources_used(path):
+    return set(NormDict.load(str(path)).provenance.policy["sources"])
+
+
+@pytest.fixture
+def corpus(tmp_path):
+    train = tmp_path / "data" / "en" / "train.norm"
+    train.parent.mkdir(parents=True)
+    train.write_text("u\tyou\nok\tok\n\n", encoding="utf-8")
+    return tmp_path / "data"
+
+
+class TestDictBuildSources:
+    @pytest.mark.parametrize("policy", ["offline", "explicit", "auto"])
+    def test_data_alone_builds_from_multilexnorm_only(
+            self, tmp_path, monkeypatch, capsys, no_resource_lookup, corpus, policy):
+        monkeypatch.setenv("MLNORM_NETWORK_POLICY", policy)   # auto: lookups would download
+        out = tmp_path / "en.normdict.json"
+        code, err = _dict_build(["--lang", "en", "--data-dir", str(corpus),
+                                 "--output", str(out)], capsys)
+        assert code == 0
+        assert _sources_used(out) == {"multilexnorm"}
+        assert no_resource_lookup == []                       # nothing installed was asked for
+        assert "no vocabulary source" in err and "--hunspell-dir" in err
+
+    def test_a_vocabulary_directory_adds_its_source_and_its_copy_scores(
+            self, tmp_path, capsys, no_resource_lookup, corpus):
+        from mlnorm.backend import PredictOptions
+        from mlnorm.backends.mfr import MfrBackend
+        from mlnorm.models import Token, TokenKind
+
+        hunspell = tmp_path / "hunspell"
+        _hunspell_file(hunspell / "en" / "en.dic", ["hello"])
+        with_vocab, without = tmp_path / "with.normdict.json", tmp_path / "without.normdict.json"
+        code, err = _dict_build(["--lang", "en", "--data-dir", str(corpus),
+                                 "--hunspell-dir", str(hunspell),
+                                 "--output", str(with_vocab)], capsys)
+        assert code == 0 and "no vocabulary source" not in err
+        assert _sources_used(with_vocab) == {"multilexnorm", "hunspell"}
+        assert _dict_build(["--lang", "en", "--data-dir", str(corpus),
+                            "--output", str(without)], capsys)[0] == 0
+        assert no_resource_lookup == []
+
+        # "hello" is in no lookup rule: only the vocabulary vouches for it.
+        token = [[Token(text="hello", kind=TokenKind.WORD, start=0, end=5,
+                        space_after=False)]]
+        def copy_score(path):
+            pred = MfrBackend(normdict_paths={"en": str(path)}).predict(
+                token, "en", PredictOptions())[0][0]
+            assert pred.output == "hello"
+            return pred.copy_score
+        assert copy_score(with_vocab) == 1.0
+        assert copy_score(without) == 0.0
+
+    def test_a_named_source_without_its_resource_is_a_clear_error(
+            self, tmp_path, monkeypatch, capsys, corpus):
+        monkeypatch.setenv("MLNORM_NETWORK_POLICY", "offline")
+        monkeypatch.setenv("MLNORM_RESOURCES_DIR", str(tmp_path / "no-resources"))
+        code, err = _dict_build(["--lang", "en", "--sources", "multilexnorm,wortschatz",
+                                 "--data-dir", str(corpus),
+                                 "--output", str(tmp_path / "x.json")], capsys)
+        assert code == 2
+        assert "source 'wortschatz' is not available" in err and "--wortschatz-dir" in err
+        assert "Traceback" not in err and not (tmp_path / "x.json").exists()
+
+    def test_unknown_source_name_is_refused(self, tmp_path, capsys, corpus):
+        code, err = _dict_build(["--lang", "en", "--sources", "multilexnorm,wortshatz",
+                                 "--data-dir", str(corpus)], capsys)
+        assert code == 2 and "unknown source(s): wortshatz" in err
+
+    def test_no_input_names_the_flags(self, capsys, no_resource_lookup):
+        code, err = _dict_build(["--lang", "en"], capsys)
+        assert code == 2 and "--data-dir or --train" in err and "--hunspell-dir" in err
+        assert no_resource_lookup == []
+
+    @pytest.mark.parametrize("flag", ["--train", "--data-dir", "--hunspell-dir"])
+    def test_a_missing_input_path_is_a_cli_error(
+            self, tmp_path, capsys, no_resource_lookup, corpus, flag):
+        # Before: a warning, "no data found, skipping" and exit status 0.
+        out = tmp_path / "en.normdict.json"
+        argv = ["--lang", "en", "--output", str(out), flag, str(tmp_path / "missing")]
+        if flag == "--hunspell-dir":
+            argv += ["--data-dir", str(corpus)]
+        code, err = _dict_build(argv, capsys)
+        assert code == 2 and f"{flag} '{tmp_path / 'missing'}' does not exist" in err
+        assert "Traceback" not in err and not out.exists()
+
+    def test_the_language_asked_for_without_data_fails(self, tmp_path, capsys,
+                                                       no_resource_lookup, corpus):
+        out = tmp_path / "vi.normdict.json"
+        code, err = _dict_build(["--lang", "vi", "--data-dir", str(corpus),
+                                 "--output", str(out)], capsys)
+        assert code == 1 and "vi: the given sources hold no data" in err
+        assert not out.exists()
+
+    @pytest.mark.parametrize("content, says", [
+        (None, "cannot be read"),
+        ("sources: [unclosed\n", "is not valid YAML at line"),
+    ], ids=["missing", "invalid"])
+    def test_config_file_problems_are_cli_errors(self, tmp_path, capsys, content, says):
+        path = tmp_path / "build.yaml"
+        if content is not None:
+            path.write_text(content, encoding="utf-8")
+        code, err = _dict_build(["--lang", "en", "--config", str(path)], capsys)
+        assert code == 2 and says in err and "Traceback" not in err
+
+
+class TestDictBuildBase:
+    """--base: a mistyped path is an error, never a silent from-scratch build."""
+
+    def _base_dir(self, tmp_path, capsys, corpus):
+        bases = tmp_path / "bases"
+        code, _ = _dict_build(["--lang", "en", "--data-dir", str(corpus),
+                               "--output", str(bases / "en.normdict.json")], capsys)
+        assert code == 0
+        return bases
+
+    def test_missing_base_file_is_an_error(self, tmp_path, capsys, corpus):
+        out = tmp_path / "en.normdict.json"
+        code, err = _dict_build(["--lang", "en", "--data-dir", str(corpus),
+                                 "--base", str(tmp_path / "typo.normdict.json"),
+                                 "--output", str(out)], capsys)
+        assert code == 2 and "--base" in err and "does not exist" in err
+        assert not out.exists()
+
+    def test_base_directory_without_the_language_asked_for_is_an_error(
+            self, tmp_path, capsys, corpus):
+        bases = self._base_dir(tmp_path, capsys, corpus)
+        (corpus / "nl").mkdir()
+        (corpus / "nl" / "train.norm").write_text("ff\tfijn\n\n", encoding="utf-8")
+        out = tmp_path / "nl.normdict.json"
+        code, err = _dict_build(["--lang", "nl", "--data-dir", str(corpus),
+                                 "--base", str(bases), "--output", str(out)], capsys)
+        assert code == 2 and "has no nl.normdict.json" in err
+        assert not out.exists()
+
+    def test_all_langs_builds_a_language_without_base_and_says_so(
+            self, tmp_path, capsys, corpus):
+        bases = self._base_dir(tmp_path, capsys, corpus)
+        (corpus / "nl").mkdir()
+        (corpus / "nl" / "train.norm").write_text("ff\tfijn\n\n", encoding="utf-8")
+        out = tmp_path / "all"
+        code, err = _dict_build(["--all-langs", "--data-dir", str(corpus),
+                                 "--base", str(bases), "--output", str(out)], capsys)
+        assert code == 0
+        assert "has no nl.normdict.json; nl is built from the sources only" in err
+        assert (out / "en.normdict.json").is_file() and (out / "nl.normdict.json").is_file()
+
+    @pytest.mark.parametrize("with_base", [False, True], ids=["no-base", "base-dir"])
+    @pytest.mark.parametrize("exists", [False, True], ids=["new-dir", "existing-dir"])
+    def test_all_langs_writes_into_the_output_directory_even_for_one_language(
+            self, tmp_path, capsys, corpus, exists, with_base):
+        # corpus holds en only: --output is still a directory, never a file.
+        out = tmp_path / "out"
+        if exists:
+            out.mkdir()
+        argv = ["--all-langs", "--data-dir", str(corpus), "--output", str(out)]
+        if with_base:
+            argv += ["--base", str(self._base_dir(tmp_path, capsys, corpus))]
+        code, err = _dict_build(argv, capsys)
+        assert code == 0, err
+        assert out.is_dir() and (out / "en.normdict.json").is_file()
+        assert sorted(p.name for p in out.iterdir()) == ["en.normdict.json"]
+
+    def test_all_langs_output_that_is_a_file_is_an_error(self, tmp_path, capsys, corpus):
+        out = tmp_path / "out"
+        out.write_text("not a directory\n", encoding="utf-8")
+        code, err = _dict_build(["--all-langs", "--data-dir", str(corpus),
+                                 "--output", str(out)], capsys)
+        assert code == 2 and "must be a directory with --all-langs" in err
+        assert out.read_text(encoding="utf-8") == "not a directory\n"

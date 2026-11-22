@@ -10,6 +10,7 @@ from mlnorm.cli.normalizer_config import (
     add_normalizer_arguments,
     build_normalizer,
     load_normalizer_config,
+    resource_error,
 )
 
 
@@ -56,24 +57,35 @@ def _run_normalize_dataset(args: argparse.Namespace) -> None:
     config = load_normalizer_config(args)
     # build_normalizer() preflights optional dependencies (tokenizer,
     # backend, language detection) and the backend configuration before any
-    # file is processed. Token-level records go through normalize_tokens(),
-    # i.e. the token-slot protocol whatever the backend config's mode.
+    # file is processed. Token-level records are already tokenized (no
+    # segmenter is run) and go through normalize_tokens(), i.e. the token-slot
+    # protocol whatever the backend config's mode.
+    token_level = dataset_io.granularity == "token"
     try:
         nz = build_normalizer(
-            config, force_token_mode=dataset_io.granularity == "token",
+            config, input_is_tokenized=token_level, force_token_mode=token_level,
         )
     except (ImportError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(2)
 
-    total = normalize_dataset(
-        nz,
-        args.input_dir,
-        args.output_dir,
-        args.file_format,
-        text_field=args.text_field,
-        token_level=args.token_level,
-        split_sentences=args.split_sentences,
-        save_alignment=args.save_alignment,
-    )
+    try:
+        total = normalize_dataset(
+            nz,
+            args.input_dir,
+            args.output_dir,
+            args.file_format,
+            text_field=args.text_field,
+            token_level=args.token_level,
+            split_sentences=args.split_sentences,
+            save_alignment=args.save_alignment,
+        )
+    except Exception as exc:                                  # noqa: BLE001
+        # A dictionary or checkpoint the backend could not load when it
+        # first needed it: one line naming it, not a traceback.
+        message = resource_error(exc)
+        if message is None:
+            raise
+        print(f"error: {message}", file=sys.stderr)
+        sys.exit(1)
     print(f"\nDone. {total} record(s) across {len(files)} file(s) → {args.output_dir}")

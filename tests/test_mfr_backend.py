@@ -528,3 +528,85 @@ class TestMfrCopyScore:
         result = apply_abstention(pred, "u", opt)
         assert result.output == "you"
         assert result.abstained is False
+
+
+# ---------------------------------------------------------------------------
+# Messages: what to do next, with commands that work from a package install
+# ---------------------------------------------------------------------------
+
+class TestMissingDictionaryMessage:
+    def test_the_suggested_build_command_works_with_an_empty_cache(
+            self, tmp_path, monkeypatch, capsys):
+        import re
+        import shlex
+        from mlnorm.cli import main
+
+        monkeypatch.setenv("MLNORM_NETWORK_POLICY", "offline")
+        monkeypatch.setenv("MLNORM_RESOURCES_DIR", str(tmp_path / "empty-resources"))
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(FileNotFoundError) as exc:
+            MfrBackend().predict([[_make_token("u")]], "en", PredictOptions())
+        message = str(exc.value)
+        assert "normdict_paths" in message and "--sources multilexnorm" in message
+        assert "mlnorm download --resource normdict" in message
+
+        # Run the suggested command as written, on a self-written .norm file.
+        command = re.search(r"(mlnorm dict-build .*?\.normdict\.json)", message).group(1)
+        (tmp_path / "train.norm").write_text("u\tyou\n\n", encoding="utf-8")
+        argv = shlex.split(command.replace("/path/to/train.norm", "train.norm"))[1:]
+        main(argv)
+        built = tmp_path / "en.normdict.json"
+        assert built.is_file()
+        pred = MfrBackend(normdict_paths={"en": str(built)}).predict(
+            [[_make_token("u")]], "en", PredictOptions())[0][0]
+        assert pred.output == "you"
+
+
+def test_policy_error_names_the_cli_build_not_a_checkout_script(tmp_path):
+    from mlnorm.dict_build import build_dict
+    from mlnorm.dict_provenance import ContaminatedArtifactError
+    from mlnorm.dict_sources.multilexnorm import MultiLexNormSource
+
+    norm = tmp_path / "train.norm"
+    norm.write_text("u\tyou\n\n", encoding="utf-8")
+    nd = build_dict("en", [MultiLexNormSource(paths={"en": [str(norm)]},
+                                              observation_policy="independent")])
+    path = tmp_path / "en.normdict.json"
+    nd.save(str(path))
+    backend = MfrBackend(normdict_paths={"en": str(path)},
+                         require_observation_policy="context_free_v1")
+    with pytest.raises(ContaminatedArtifactError) as exc:
+        backend.load("en")
+    assert "mlnorm dict-build --observation-policy context_free_v1" in str(exc.value)
+    assert "scripts/" not in str(exc.value)
+
+
+class TestInstalledDictionary:
+    """An explicit dictionary wins; an installed one is found offline."""
+
+    @staticmethod
+    def _normdict(path, target):
+        from mlnorm.dict_build import build_dict
+        from mlnorm.dict_sources.multilexnorm import MultiLexNormSource
+        norm = path.parent / f"{path.stem}.norm"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        norm.write_text(f"u\t{target}\n\n", encoding="utf-8")
+        build_dict("en", [MultiLexNormSource(paths={"en": [str(norm)]})]).save(str(path))
+        return path
+
+    def _install(self, tmp_path, monkeypatch, target="you"):
+        monkeypatch.setenv("MLNORM_NETWORK_POLICY", "offline")
+        resources = tmp_path / "resources"
+        self._normdict(resources / "normdict" / "en.normdict.json", target)
+        monkeypatch.setenv("MLNORM_RESOURCES_DIR", str(resources))
+
+    def test_installed_dictionary_is_found_offline(self, tmp_path, monkeypatch):
+        self._install(tmp_path, monkeypatch)
+        pred = MfrBackend().predict([[_make_token("u")]], "en", PredictOptions())[0][0]
+        assert pred.output == "you"
+
+    def test_explicit_dictionary_wins_over_the_installed_one(self, tmp_path, monkeypatch):
+        self._install(tmp_path, monkeypatch, target="you")
+        mine = self._normdict(tmp_path / "mine" / "en.normdict.json", "ya")
+        backend = MfrBackend(normdict_paths={"en": str(mine)})
+        assert backend.predict([[_make_token("u")]], "en", PredictOptions())[0][0].output == "ya"

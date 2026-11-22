@@ -560,3 +560,61 @@ class TestRunner:
         normalize_tokens_file(nz, good, str(tmp_path / "good.jsonl"),
                               lang="en", report=rep)
         assert rep.backend_counters == {EMPTY_TARGET_BLOCKED_SOURCE: 1}
+
+
+# ---------------------------------------------------------------------------
+# C3 through the CLI: dict-build defaults to context_free_v1
+# ---------------------------------------------------------------------------
+
+def _dict_build(argv, capsys):
+    from mlnorm.cli import main
+    try:
+        main(["dict-build", "--lang", "en", *argv])
+        code = 0
+    except SystemExit as exc:
+        code = exc.code
+    return code, capsys.readouterr().err
+
+
+class TestDictBuildCliPolicy:
+    def test_default_build_is_context_free(self, tmp_path, capsys):
+        out = tmp_path / "en.normdict.json"
+        code, _ = _dict_build(["--train", _write(tmp_path, GOLD),
+                               "--output", str(out)], capsys)
+        assert code == 0
+        nd = NormDict.load(str(out))
+        assert chain_observation_policy(nd.provenance) == POLICY_CONTEXT_FREE
+        assert nd.entries["self"].norm == "self"         # the merge tail is no rule
+
+    def test_independent_base_is_refused_and_both_remedies_work(self, tmp_path, capsys):
+        base = _save(_build(_write(tmp_path, GOLD, "base.norm"), POLICY_INDEPENDENT),
+                     tmp_path / "base") / "en.normdict.json"
+        before = base.read_bytes()
+        more = _write(tmp_path, "u\tyou\nok\tok\n\n", "more.norm")
+        out = tmp_path / "out.normdict.json"
+
+        # Default policy on an independent base: refused, naming both ways out.
+        code, err = _dict_build(["--train", more, "--base", str(base),
+                                 "--output", str(out)], capsys)
+        assert code == 1
+        assert "without --base" in err and "--observation-policy independent" in err
+        assert not out.exists() and base.read_bytes() == before
+
+        # Way 1: keep the base's build, chosen explicitly.
+        code, _ = _dict_build(["--train", more, "--base", str(base),
+                               "--observation-policy", "independent",
+                               "--output", str(out)], capsys)
+        assert code == 0
+        kept = NormDict.load(str(out))
+        assert chain_observation_policy(kept.provenance) == POLICY_INDEPENDENT
+        assert {"ya", "u", "ok"} <= set(kept.entries)       # base entries carried over
+        assert base.read_bytes() == before
+
+        # Way 2: rebuild from the equivalent sources without --base.
+        rebuilt = tmp_path / "rebuilt.normdict.json"
+        code, _ = _dict_build(["--train", _write(tmp_path, GOLD), more,
+                               "--output", str(rebuilt)], capsys)
+        assert code == 0
+        fresh = NormDict.load(str(rebuilt))
+        assert chain_observation_policy(fresh.provenance) == POLICY_CONTEXT_FREE
+        assert fresh.entries["self"].norm == "self"

@@ -1120,3 +1120,51 @@ class TestTiedWeightRepairReporting:
         after = source.split(marker, 1)[1]
         # The next statement after the repair is the report, not the handler.
         assert after.split("\n")[1].strip() == "return True"
+
+
+# ---------------------------------------------------------------------------
+# A checkpoint that cannot be loaded says why and what to do
+# ---------------------------------------------------------------------------
+
+class TestCheckpointAvailabilityMessages:
+    def test_missing_local_checkpoint_directory(self, tmp_path):
+        from mlnorm.normalizer import Normalizer
+        nz = Normalizer("en", backend="ufal", model_map={"en": str(tmp_path / "missing")})
+        with pytest.raises(FileNotFoundError,
+                           match=r"checkpoint directory .* \(model_map\) does not exist"):
+            nz.warmup("en")
+
+    def test_empty_cache_offline_says_how_to_fetch_it(self, tmp_path, monkeypatch):
+        from mlnorm.normalizer import Normalizer
+        monkeypatch.setenv("MLNORM_NETWORK_POLICY", "offline")
+        nz = Normalizer("en", backend="ufal", cache_dir=str(tmp_path / "empty-cache"))
+        with pytest.raises(FileNotFoundError) as exc:
+            nz.warmup("en")
+        message = str(exc.value)
+        assert "not in the local cache" in message and "'offline'" in message
+        assert "mlnorm download --backend ufal --lang en" in message
+
+    @pytest.mark.parametrize("where", ["local-directory", "cached-snapshot"])
+    def test_a_checkpoint_that_fails_to_read_keeps_its_own_error(
+            self, tmp_path, monkeypatch, where):
+        # Not a cache miss: the "fetch it first" advice would send the user
+        # after the wrong problem.
+        import huggingface_hub
+        from mlnorm.backends.ufal import inference
+        from mlnorm.normalizer import Normalizer
+        monkeypatch.setenv("MLNORM_NETWORK_POLICY", "offline")
+
+        def unreadable(*args, **kwargs):
+            raise OSError("simulated: the weights cannot be read")
+        monkeypatch.setattr(inference.T5ForConditionalGeneration, "from_pretrained", unreadable)
+        if where == "local-directory":
+            ckpt = tmp_path / "ckpt"
+            ckpt.mkdir()
+            nz = Normalizer("en", backend="ufal", model_map={"en": str(ckpt)})
+        else:
+            monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache",
+                                lambda *a, **k: str(tmp_path / "config.json"))
+            nz = Normalizer("en", backend="ufal", cache_dir=str(tmp_path / "cache"))
+        with pytest.raises(OSError, match="simulated: the weights cannot be read") as exc:
+            nz.warmup("en")
+        assert "not in the local cache" not in str(exc.value)

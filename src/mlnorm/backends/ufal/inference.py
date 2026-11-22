@@ -8,6 +8,7 @@ postprocessing. Self-contained — does not import from ufal/.
 from __future__ import annotations
 
 import logging
+import os
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from typing import Optional
@@ -54,6 +55,41 @@ def classify_source(
         return "passthrough"
     return "model"
 
+
+
+def _names_a_local_path(path: str) -> bool:
+    """A model_map value that can only be a filesystem path, not a repo id."""
+    return (os.path.isabs(path) or path.startswith((".", "~"))
+            or path.count("/") > 1 or os.sep != "/" and os.sep in path)
+
+
+def _hub_cache_miss(model_path: str, revision: Optional[str],
+                    cache_dir: Optional[str]) -> bool:
+    """
+    Whether *model_path* is a Hub repo whose snapshot is absent from the local
+    cache (its ``config.json`` is not there). False for a local directory, for
+    a cached snapshot, and when the cache cannot be inspected.
+    """
+    if os.path.isdir(model_path):
+        return False
+    try:
+        from huggingface_hub import try_to_load_from_cache
+        cached = try_to_load_from_cache(
+            model_path, "config.json", cache_dir=cache_dir, revision=revision)
+    except Exception:                                        # noqa: BLE001
+        return False
+    return not isinstance(cached, str)
+
+
+def _network_off(local_only: bool) -> Optional[str]:
+    """Why the Hub may not be contacted, or None if it may."""
+    if local_only:
+        from mlnorm.resource_registry import get_network_policy
+        return (f"the network policy is '{get_network_policy().value}' "
+                f"(MLNORM_NETWORK_POLICY)")
+    if os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes", "on"):
+        return "HF_HUB_OFFLINE is set"
+    return None
 
 @dataclass
 class WordPrediction:
@@ -557,6 +593,13 @@ class ModelRegistry:
         """
         # Resolve to an actual path first (may raise for unavailable checkpoints)
         model_path = self._resolve_model_path(model_id, lang)
+        # A model_map entry naming a local directory must exist: a missing
+        # path would otherwise be read as a Hub repo id and fail obscurely.
+        if _names_a_local_path(model_path) and not os.path.isdir(model_path):
+            raise FileNotFoundError(
+                f"UFAL checkpoint directory {model_path!r} for '{lang}' "
+                f"(model_map) does not exist."
+            )
         self._lang_paths[lang] = model_path
 
         if model_path in self._cache:
@@ -577,12 +620,27 @@ class ModelRegistry:
         logger.info(f"Loading model for '{lang}' from '{model_path}'")
         local_only = requires_local_only()
         revision = resolve_revision(model_path, resource_id=f"ufal.model.{lang}")
-        model = T5ForConditionalGeneration.from_pretrained(
-            model_path,
-            cache_dir=self.cache_dir,
-            revision=revision,
-            local_files_only=local_only,
-        )
+        try:
+            model = T5ForConditionalGeneration.from_pretrained(
+                model_path,
+                cache_dir=self.cache_dir,
+                revision=revision,
+                local_files_only=local_only,
+            )
+        except OSError as exc:
+            # Only a confirmed cache miss gets the "fetch it first" advice; a
+            # local checkpoint that cannot be read, or a cached one that
+            # fails for another reason, keeps its own error.
+            offline = _network_off(local_only)
+            if offline is None or not _hub_cache_miss(model_path, revision, self.cache_dir):
+                raise
+            raise FileNotFoundError(
+                f"UFAL checkpoint {model_path} (revision {revision or 'default'}) "
+                f"for '{lang}' is not in the local cache, and {offline}. Fetch "
+                f"it first with: mlnorm download --backend ufal --lang {lang} "
+                f"(with network access), or point model_map at a local "
+                f"checkpoint directory."
+            ) from exc
         # Record in run manifest
         manifest = get_current_manifest()
         manifest.record_resource(

@@ -692,8 +692,9 @@ class Normalizer:
         naming the exact install command.
 
         Checks, in order: language detection (when the language is
-        ``"auto"``), the tokenizer for the resolved language, and the
-        backend's own dependencies.
+        ``"auto"``), else the language's profile (an unknown code is refused)
+        and, for raw text, its tokenizer; that the backend supports the
+        language; and the backend's own dependencies.
 
         Args:
             lang: Language to check. Defaults to the Normalizer's language.
@@ -716,20 +717,26 @@ class Normalizer:
 
         Raises:
             ImportError: With the ``pip install`` command needed.
-            ValueError: A backend configuration the run cannot use (e.g. LLM
-                token mode without the model's limits).
+            ValueError: An unknown language, a language the backend does not
+                support, or a backend configuration the run cannot use (e.g.
+                LLM token mode without the model's limits).
         """
         effective = lang or self.default_lang
+        profile = None
         if effective == "auto":
             from mlnorm.lang_detect import _check_langdetect
             _check_langdetect()
-        elif not input_is_tokenized:
-            from mlnorm.tokenization import check_tokenizer_requirements
-            check_tokenizer_requirements(
-                get_profile(effective, bias=self.bias, casing=self.casing)
-            )
+        else:
+            # An unknown language is refused here, also for pre-tokenized
+            # input, rather than once the input is being read.
+            profile = get_profile(effective, bias=self.bias, casing=self.casing)
+            if not input_is_tokenized:
+                from mlnorm.tokenization import check_tokenizer_requirements
+                check_tokenizer_requirements(profile)
 
         backend = self._ensure_backend()
+        if profile is not None:
+            self._check_backend_supports(backend, profile.lang)
         check = getattr(backend, "check_requirements", None)
         if callable(check):
             if force_token_mode and _accepts_keyword(check, "force_token_mode"):

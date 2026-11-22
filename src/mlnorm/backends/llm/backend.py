@@ -1559,10 +1559,9 @@ class LlmBackend(Backend):
             f"llm token mode needs the limits of model {self.cfg.model!r} "
             f"(provider {self.cfg.provider!r}) to budget its requests, but "
             f"{' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} "
-            f"not known. Set {'it' if len(missing) == 1 else 'them'} in the "
-            f"LLM config from the model's documentation or provider metadata "
-            f"(see configs/llm_token_budget.example.yaml); no limit is "
-            f"assumed."
+            f"not known. Set {' and '.join(missing)} in the LLM config "
+            f"(backend_config, or the --backend-config YAML) from the model's "
+            f"documentation or provider metadata; no limit is assumed."
         )
 
     def _count_prompt(self, provider, system: str, user: str) -> TokenCount:

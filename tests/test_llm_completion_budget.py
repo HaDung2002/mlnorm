@@ -1004,6 +1004,15 @@ class TestBudgetPreflight:
             backend.check_requirements()
         assert backend._provider is None
 
+    def test_message_names_the_field_and_where_to_set_it(self, monkeypatch):
+        _no_client(monkeypatch)
+        with pytest.raises(TokenBudgetConfigError) as exc:
+            _llm(max_output_tokens=8192).check_requirements()
+        message = str(exc.value)
+        assert "Set context_window_tokens in the LLM config" in message
+        assert "--backend-config" in message
+        assert "configs/" not in message          # no path that exists only in a checkout
+
     def test_limits_in_the_config_pass(self, monkeypatch):
         _no_client(monkeypatch)
         _llm(**_LIMITS).check_requirements()
@@ -1049,6 +1058,9 @@ class TestBudgetPreflight:
         calls = []
 
         class PlainBackend:                 # e.g. a third-party plugin
+            def supports(self, lang):
+                return True
+
             def check_requirements(self):
                 calls.append("plain")
 
@@ -1065,18 +1077,30 @@ class TestBudgetPreflight:
         seen = []
         if signature == "positional-only":
             class Plugin:
+                def supports(self, lang):
+                    return True
+
                 def check_requirements(self, force_token_mode=None, /):
                     seen.append(force_token_mode)
         elif signature == "keyword":
             class Plugin:
+                def supports(self, lang):
+                    return True
+
                 def check_requirements(self, *, force_token_mode=None):
                     seen.append(force_token_mode)
         elif signature == "var-keyword":
             class Plugin:
+                def supports(self, lang):
+                    return True
+
                 def check_requirements(self, **kwargs):
                     seen.append(kwargs.get("force_token_mode"))
         else:
             class Plugin:
+                def supports(self, lang):
+                    return True
+
                 def check_requirements(self, **force_token_mode):
                     seen.append(force_token_mode.get("force_token_mode"))
         nz = Normalizer(lang="en", backend="mfr")
