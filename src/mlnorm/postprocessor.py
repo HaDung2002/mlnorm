@@ -131,6 +131,15 @@ def get_postprocessor(name: str, bias: float = 1.0) -> AbstractPostprocessor:
 # Rule-based cleanup layer (Idea 6 from POSTPROCESSING_IDEAS.md)
 # ---------------------------------------------------------------------------
 
+# Varieties whose model input is lowercased but whose normalization adds
+# capitals a token never had: in Turkish-German, German nouns are capitalized
+# (``schule`` → ``Schule``). The lowercased input cannot have produced such a
+# capital, so for these a case-only prediction is kept when the raw token is
+# all lowercase. A case-only prediction for a token that already has capitals
+# (``Haha`` → ``haha``, ``:D`` → ``:d``) is still reverted: there the model is
+# echoing its lowercased input.
+_KEEPS_ADDED_UPPERCASE: frozenset[str] = frozenset({"trde"})
+
 # Per-language sets of common function words that should never produce empty
 # output (false MERGE). Kept intentionally small — only common pronouns,
 # conjunctions, adverbs, and particles that are clearly standalone words.
@@ -347,7 +356,9 @@ class CleanupRules:
         6b. Casing-only difference → treat as COPY, only when
             ``revert_casing_only`` is True (the UFAL backend enables it only
             for profiles that lowercase the model input, where the model never
-            saw the original casing)
+            saw the original casing). For the varieties in
+            ``_KEEPS_ADDED_UPPERCASE`` (``trde``), a case-only prediction for
+            an all-lowercase raw token is kept (``schule`` → ``Schule``).
         6c. Alphabetic input → non-alphabetic output → COPY
         6d. Empty output for protected function words → COPY
 
@@ -384,7 +395,8 @@ class CleanupRules:
         These rules fix known systematic errors that should be caught
         regardless of the ``enhance`` setting:
             6a. Serbian hyphen-prefix removal
-            6b. Casing-only difference → COPY (only if ``revert_casing_only``)
+            6b. Casing-only difference → COPY (only if ``revert_casing_only``;
+                ``trde`` keeps capitals added to an all-lowercase token)
             6c. Alphabetic input → non-alphabetic output → COPY
             6d. Empty output for protected function words → COPY
         """
@@ -428,8 +440,16 @@ class CleanupRules:
         return output
 
     def _casing_only(self, raw: str, output: str) -> str:
-        """6b: If only casing differs, treat as COPY."""
+        """
+        6b: If only casing differs, treat as COPY.
+
+        Except, for the varieties in ``_KEEPS_ADDED_UPPERCASE``, when the raw
+        token is all lowercase: the prediction can only have added capitals,
+        which the lowercased model input cannot account for, so it is kept.
+        """
         if output and output.lower() == raw.lower() and output != raw:
+            if self.lang in _KEEPS_ADDED_UPPERCASE and raw == raw.lower():
+                return output
             return raw
         return output
 

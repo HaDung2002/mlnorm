@@ -4,7 +4,9 @@ German (``lowercase=False``) scores case-sensitively and 37.5% of its gold
 test edits are case-only (``endlich`` → ``Endlich``). When the model sees the
 original casing, a case-only change is its normalization and must survive,
 with or without ``enhance``. Profiles that lowercase the model input still get
-the RAW casing back for case-only outputs. No weights: CPU tensors only.
+the RAW casing back for case-only outputs — except that ``trde`` keeps capitals
+added to an all-lowercase token (``schule`` → ``Schule``), which the lowercased
+input cannot explain. No weights: CPU tensors only.
 """
 from dataclasses import replace
 from types import SimpleNamespace
@@ -19,7 +21,7 @@ pytest.importorskip("transformers", reason="needs transformers: pip install 'mln
 from mlnorm.backends.ufal.inference import InferenceEngine  # noqa: E402
 from mlnorm.backends.ufal.input_construction import ModelInput  # noqa: E402
 from mlnorm.models import Token, TokenKind  # noqa: E402
-from mlnorm.profiles import get_profile  # noqa: E402
+from mlnorm.profiles import SUPPORTED_LANGUAGES, get_profile  # noqa: E402
 
 
 # --- CleanupRules ---------------------------------------------------------
@@ -110,3 +112,44 @@ def test_lowercasing_profile_still_restores_raw_casing():
     assert get_profile("en").lowercase is True
     # The model sees "hello" and answers in lowercase; COPY keeps RAW casing.
     assert run_engine("en", ["Hello"], ["hello"]) == ["Hello"]
+
+
+# --- trde: capitals added to an all-lowercase token are kept ----------------
+
+@pytest.mark.parametrize("raw, output, expected", [
+    ("schule", "Schule", "Schule"),    # adds a capital to a lowercase token: kept
+    ("liste", "Liste", "Liste"),
+    ("Haha", "haha", "Haha"),          # drops a capital the token had: reverted
+    ("Wenn", "wenn", "Wenn"),
+    (":D", ":d", ":D"),
+    ("Ahaha", "AHAHA", "Ahaha"),       # raw already has capitals: reverted
+])
+def test_trde_keeps_only_capitals_added_to_a_lowercase_token(raw, output, expected):
+    rules = CleanupRules("trde")
+    assert rules.safety_clean(raw, output) == expected
+    assert rules.clean(raw, output, [(output, -0.1), ("other", -9.0)]) == expected
+
+
+@pytest.mark.parametrize("enhance", [False, True])
+def test_trde_engine_keeps_added_capitals_and_restores_dropped_ones(enhance):
+    assert get_profile("trde").lowercase is True          # input still lowercased
+    raws = ["schule", "Haha", ":D", "liste", "Wenn"]
+    best = ["Schule", "haha", ":d", "Liste", "wenn"]
+    assert run_engine("trde", raws, best, enhance=enhance) == [
+        "Schule", "Haha", ":D", "Liste", "Wenn"]
+
+
+OTHER_LOWERCASING = [lang for lang in SUPPORTED_LANGUAGES
+                     if get_profile(lang).lowercase and lang != "trde"]
+
+
+@pytest.mark.parametrize("lang", OTHER_LOWERCASING)
+def test_other_lowercasing_profiles_keep_the_old_rule(lang):
+    rules = CleanupRules(lang)
+    assert rules.safety_clean("schule", "Schule") == "schule"
+    assert rules.safety_clean("Haha", "haha") == "Haha"
+
+
+def test_iden_engine_keeps_the_old_rule():
+    assert "iden" in OTHER_LOWERCASING
+    assert run_engine("iden", ["schule", "Haha"], ["Schule", "haha"]) == ["schule", "Haha"]
