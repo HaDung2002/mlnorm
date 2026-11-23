@@ -108,7 +108,7 @@ mlnorm normalize --lang en --backend mfr --backend-config mfr.yaml --input posts
 
 ## Backends and resources
 
-- **MFR** (core). Most-frequent-replacement lookup in a normalization dictionary (`*.normdict.json`), set with `normdict_paths` or `normdict_dir`. An explicitly configured path always takes precedence over a downloaded resource. Build dictionaries with `mlnorm dict-build` and check them with `mlnorm dict-verify --strict`.
+- **MFR** (core). Most-frequent-replacement lookup in a normalization dictionary (`*.normdict.json`). The managed `normdict` resource is for general normalization and may include benchmark test annotations. For independent MultiLexNorm++ test evaluation, build a separate train/dev dictionary with `mlnorm dict-build`, verify it with `mlnorm dict-verify --strict --require-eval-independent`, and select each file explicitly with `normdict_paths` and `require_eval_independence: true` in the backend configuration.
 - **UFAL** (`ufal` extra). ByT5 checkpoints listed under [Language profiles](#language-profiles), with their verification status, at pinned revisions, downloaded from the Hugging Face Hub on first use and cached. To run offline, fetch them first, e.g. `mlnorm download --backend ufal --lang en`; it fetches only the checkpoints the profiles enable. A checkpoint runs only with the convention declared for its exact revision (how whitespace sits around the input's sentinel tokens, the target format, and the model's `<extra_id_0>` ID); nothing is inferred from the checkpoint's files. For a checkpoint mlnorm declares none for — a local directory given through `model_map`, another revision, or a profile marked "Convention pending" — state it in the backend configuration: `compatibility_map: {<checkpoint>: {whitespace: ..., target_format: ..., sentinel_id_0_model: ..., revision: ...}}`, where `revision` is the full commit SHA the declaration holds for (a branch or tag such as `main` is refused; no `revision` for a local directory). Lockfile pins must be commit SHAs too. A declaration that contradicts a shipped one is refused unless `allow_convention_override: true` is set, which the run manifest records.
 - **LLM** (`llm` extra). OpenAI-compatible chat APIs, including local servers. The configuration names `provider` and `model`. The default token mode answers each token slot by address and fails a run with unanswered slots rather than copying them; it needs the model's `context_window_tokens` and `max_output_tokens` (the `huggingface` provider reads them from the model), checked before any input is read. `mode: string` (whole-sentence rewrite) is opt-in. The API key comes from the provider's environment variable (e.g. `OPENAI_API_KEY`) or an `api_key_file`; never commit a key. The CLI takes LLM settings through `--backend-config`; the `llm` extra installs the PyYAML it reads with, so no separate `yaml` extra is needed.
 - **Cascade** (core). Runs backends in order, e.g. a confident MFR lookup first and another backend for the rest.
@@ -119,26 +119,28 @@ Network access for resources follows `MLNORM_NETWORK_POLICY`: `auto` (default) d
 
 Two scripts in a source checkout prepare the `normdict` resource. They are not installed with the package, and every location is chosen by the caller; relative paths are resolved from the directory the command runs in.
 
+For the general-purpose resource, use the official corpus mapped to MLNorm language codes. The example below assumes that the test annotations and vocabulary inputs have been cleared for redistribution. Include them explicitly and record the sources and splits for each dictionary.
+
 ```bash
 # 1. Hunspell word lists into a directory you choose. Each set gets SOURCE.json
 #    with the upstream repository and commit. Exit status 1 if any set failed.
 bash scripts/download_hunspell.sh --dest work/hunspell        # add --include-ja for ja
 
-# 2. Rebuild into a staging directory (MultiLexNorm++ train+dev, context_free_v1).
+# 2. Stage the general-purpose dictionaries with context_free_v1.
 python scripts/rebuild_normdicts.py \
     --data-dir work/multilexnorm++ \
+    --include-test \
     --wortschatz-dir work/wortschatz --hunspell-dir work/hunspell \
     --allow-missing-vocab iden,trde \
-    --output build/normdict --report build/normdict-report.json \
-    --compare-to CURRENT_NORMDICTS          # optional: deltas against the artifacts in use
+    --output build/normdict --report build/normdict-report.json
 
 # 3. Verify the staged artifacts before publishing them.
 mlnorm dict-verify build/normdict --strict
 ```
 
-- `rebuild_normdicts.py` uses the `train,dev` splits and the `context_free_v1` observation policy by default; `--observation-policy independent` and `--include-test` must be chosen explicitly and are recorded in the provenance.
+- `rebuild_normdicts.py` defaults to `train,dev` and `context_free_v1`. For benchmark evaluation, start a fresh build in a separate output directory and omit `--include-test`. The build records the observation policy and actual input splits in provenance.
 - Each language needs at least one valid word from a given Wortschatz or Hunspell source; a file that holds no valid word does not count. `--allow-missing-vocab` names the languages of the build that legitimately have none (`iden` and `trde` in MultiLexNorm++); any other language without vocabulary fails, and a source that was given but cannot be read fails in every case.
-- `--dry-run` builds and reports without writing an artifact (a `--report` is still written).
+- `--dry-run` builds and reports without writing an artifact (a `--report` is still written). Use `--compare-to` with the current artifact directory to report deltas.
 - `download_hunspell.sh` copies the upstream license and readme files it finds next to each pair, but does not review them: check each set's terms before redistributing it. The Japanese set has no declared license.
 
 ## Running Tests
