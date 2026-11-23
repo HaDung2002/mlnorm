@@ -17,6 +17,16 @@ import torch
 from transformers import AutoTokenizer, T5ForConditionalGeneration
 
 from mlnorm.backend import BackendContractError
+from mlnorm.backends.ufal.conventions import (
+    ResolvedCheckpoint,
+    UfalConventionError,
+    names_a_local_path,
+    package_declaration,
+    resolve_checkpoint,
+    resolve_tokenizer_fallback,
+    validate_compatibility_map,
+    validate_override_flag,
+)
 from mlnorm.backends.ufal.input_construction import ModelInput, batch_inputs, sort_by_length
 from mlnorm.postprocessor import CleanupRules, DictValidator, get_postprocessor, load_dict_validator
 from mlnorm.profiles import LangProfile
@@ -24,7 +34,6 @@ from mlnorm.resource_registry import (
     TOKENIZER_REPO_ID,
     TOKENIZER_REVISION,
     get_current_manifest,
-    get_model_revision,
     requires_local_only,
     resolve_revision,
 )
@@ -54,13 +63,6 @@ def classify_source(
     if postprocessor_forced:
         return "passthrough"
     return "model"
-
-
-
-def _names_a_local_path(path: str) -> bool:
-    """A model_map value that can only be a filesystem path, not a repo id."""
-    return (os.path.isabs(path) or path.startswith((".", "~"))
-            or path.count("/") > 1 or os.sep != "/" and os.sep in path)
 
 
 def _hub_cache_miss(model_path: str, revision: Optional[str],
@@ -147,19 +149,39 @@ class ModelCompatibility:
     whitespace: str = "spaced"
     #: True/False once the tied-weight guard ran; None if it was not reached.
     tied_lm_head_repaired: Optional[bool] = None
+    #: Revision of the tokenizer files used — the checkpoint's own revision,
+    #: or the base tokenizer's when the checkpoint ships none.
+    tokenizer_revision: Optional[str] = None
+    #: Where ``revision`` came from: lockfile, registry, declaration or local.
+    revision_source: Optional[str] = None
+    #: Where the convention came from: package, explicit or override.
+    convention_source: Optional[str] = None
+    #: The shipped convention an override replaced (None without one).
+    package_convention: Optional[dict] = None
+    #: The base tokenizer this bundle would fall back to (``repo``,
+    #: ``revision``), as resolved when it was built. Part of the checkpoint
+    #: binding, so a bundle is reused only under the same pair.
+    tokenizer_fallback_repo: Optional[str] = None
+    tokenizer_fallback_revision: Optional[str] = None
 
     def to_dict(self) -> dict:
         """Serializable form, for the run manifest."""
         return {
             "model_path": self.model_path,
             "revision": self.revision,
+            "revision_source": self.revision_source,
             "tokenizer_source": self.tokenizer_source,
+            "tokenizer_revision": self.tokenizer_revision,
             "sentinel_id_0_tokenizer": self.sentinel_id_0_tokenizer,
             "sentinel_id_0_model": self.sentinel_id_0_model,
             "needs_sentinel_remap": self.needs_sentinel_remap,
             "sentinel_remap_offset": self.sentinel_remap_offset,
             "target_format": self.target_format,
             "whitespace": self.whitespace,
+            "convention_source": self.convention_source,
+            "package_convention": self.package_convention,
+            "tokenizer_fallback": {"repo": self.tokenizer_fallback_repo,
+                                   "revision": self.tokenizer_fallback_revision},
             "tied_lm_head_repaired": self.tied_lm_head_repaired,
         }
 
@@ -213,6 +235,7 @@ class ModelRegistry:
         cache_dir: Optional[str] = None,
         model_map: Optional[dict[str, str]] = None,
         compatibility_map: Optional[dict[str, dict]] = None,
+        allow_convention_override: bool = False,
     ):
         """
         Args:
@@ -220,13 +243,20 @@ class ModelRegistry:
                     Auto-detects if not provided.
             max_models: Maximum number of models to keep in memory.
             cache_dir: Local cache directory for downloaded models.
-            model_map: Optional mapping from profile model IDs (e.g. "ufal/en")
-                       to actual Hugging Face model paths or local paths.
-            compatibility_map: Optional per-checkpoint declarations, keyed by
-                       resolved model path, with any of ``sentinel_id_0_model``
-                       and ``target_format``. A declaration always wins over
-                       the numbering heuristic — needed for any checkpoint
-                       whose convention cannot be read off its config.
+            model_map: Optional mapping from a language code or a profile
+                       model ID to the checkpoint to load (a Hugging Face repo
+                       or a local directory). An entry selects the checkpoint
+                       explicitly.
+            compatibility_map: Optional declarations, keyed by checkpoint (as
+                       the run resolves it), each stating ``whitespace``,
+                       ``target_format`` and ``sentinel_id_0_model`` and,
+                       optionally, the ``revision`` they hold for. Needed for
+                       a checkpoint mlnorm ships no declaration for; see
+                       :func:`mlnorm.backends.ufal.conventions.resolve_checkpoint`.
+            allow_convention_override: Let a ``compatibility_map`` entry
+                       replace the shipped convention of a checkpoint. Off by
+                       default; for deliberate experiments, which the run
+                       manifest then records as such.
         """
         if device is None:
             self.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -237,6 +267,10 @@ class ModelRegistry:
         self.cache_dir = cache_dir
         self.model_map = model_map or {}
         self.compatibility_map = compatibility_map or {}
+        # Validated up front: a malformed declaration is a configuration error,
+        # reported before any checkpoint is touched.
+        validate_compatibility_map(self.compatibility_map)
+        self.allow_convention_override = validate_override_flag(allow_convention_override)
         # Cache of fully-built bundles, keyed by resolved model path. A
         # bundle is published only once its model, tokenizer and conventions
         # are all in place, so a failure part-way through a load cannot leave
@@ -267,7 +301,30 @@ class ModelRegistry:
         self._sentinel_id_min: int = 0
         self._sentinel_id_max: int = 0
 
-    def _get_or_load_tokenizer(self, model_path: str) -> tuple[object, str]:
+    def _tokenizer_sources(
+        self, model_path: str, revision: Optional[str] = None,
+        fallback: Optional[tuple[str, str]] = None,
+    ) -> list[tuple[str, Optional[str]]]:
+        """
+        Where *model_path*'s tokenizer may come from, each with its revision:
+        the checkpoint's own files at the checkpoint's revision, then the base
+        ByT5 tokenizer (*fallback*: the ``(repo, revision)`` the resolver
+        pinned, which the checkpoint binding records). Without *revision*, a
+        Hub checkpoint's pin is looked up — lockfile included, when it names
+        this repository; without *fallback*, the base tokenizer's pin is.
+        """
+        if revision is None and not names_a_local_path(model_path) \
+                and not os.path.isdir(model_path):
+            revision = resolve_revision(model_path)
+        if fallback is None:
+            fallback_repo, fallback_revision, _ = resolve_tokenizer_fallback()
+            fallback = (fallback_repo, fallback_revision)
+        return [(model_path, revision), fallback]
+
+    def _get_or_load_tokenizer(
+        self, model_path: str, revision: Optional[str] = None,
+        fallback: Optional[tuple[str, str]] = None,
+    ) -> tuple[object, str]:
         """
         Load the ByT5 tokenizer **for this checkpoint**.
 
@@ -282,17 +339,21 @@ class ModelRegistry:
         common case — every checkpoint falling back to the same base — still
         loads once.
 
+        Args:
+            model_path: The checkpoint.
+            revision: The checkpoint revision the run loads, so its tokenizer
+                files come from the same revision as its weights. Looked up
+                when omitted.
+            fallback: ``(repo, revision)`` of the base tokenizer to fall back
+                to, as resolved for the run. Looked up when omitted.
+
         Returns:
             ``(tokenizer, source)`` for *model_path*.
         """
         # use_fast=False loads the slow ByT5Tokenizer (vocab_size=384),
         # which matches the model's sentinel token convention exactly.
         local_only = requires_local_only()
-        sources = [
-            (model_path, resolve_revision(model_path)),
-            (TOKENIZER_REPO_ID, resolve_revision(
-                TOKENIZER_REPO_ID, resource_id="tokenizer.byt5-small")),
-        ]
+        sources = self._tokenizer_sources(model_path, revision, fallback)
         errors: list[str] = []
         for source, revision in sources:
             cache_key = f"{source}@{revision or 'default'}"
@@ -336,40 +397,6 @@ class ModelRegistry:
             f"checkpoint or the base model. Tried: {'; '.join(errors)}. "
             "Ensure transformers is installed and, if network policy is "
             "'explicit' or 'offline', that models are pre-downloaded."
-        )
-
-    def _setup_sentinel_remap(self, model: T5ForConditionalGeneration) -> None:
-        """
-        Detect and configure sentinel token ID remapping.
-
-        The ÚFAL models were trained with transformers~=4.8 where ByT5Tokenizer
-        had vocab_size=384 and <extra_id_0>=383 (numbered backward from vocab end).
-        In newer transformers (>=4.26), vocab_size=256 and <extra_id_0>=259
-        (numbered forward). The IDs occupy the same range [259, 383] but are
-        reversed: new <extra_id_0> (259) = old <extra_id_124>, etc.
-
-        This method detects the mismatch and sets up a symmetric remap:
-            remapped_id = remap_sum - id, where remap_sum = 259 + 383 = 642
-        """
-        tokenizer = self._tokenizer
-        model_vocab_size = model.config.vocab_size  # 384
-        tok_id_0 = tokenizer.convert_tokens_to_ids("<extra_id_0>")
-        model_id_0 = model_vocab_size - 1  # 383 (old convention)
-
-        if tok_id_0 == model_id_0:
-            self._needs_sentinel_remap = False
-            logger.info(f"Sentinel IDs match (both {tok_id_0}), no remapping needed")
-            return
-
-        # Compute remap parameters
-        self._needs_sentinel_remap = True
-        self._sentinel_remap_offset = tok_id_0 + model_id_0  # 259 + 383 = 642
-        self._sentinel_id_min = min(tok_id_0, model_id_0)  # 259
-        self._sentinel_id_max = max(tok_id_0, model_id_0)  # 383
-        logger.info(
-            f"Sentinel ID mismatch detected: tokenizer <extra_id_0>={tok_id_0}, "
-            f"model expects {model_id_0}. Remapping IDs in [{self._sentinel_id_min}, "
-            f"{self._sentinel_id_max}] via id -> {self._sentinel_remap_offset} - id"
         )
 
     def compat_for(self, model) -> ModelCompatibility:
@@ -451,7 +478,8 @@ class ModelRegistry:
         return input_ids
 
     def _fix_tied_lm_head(
-        self, model: T5ForConditionalGeneration, model_path: str
+        self, model: T5ForConditionalGeneration, model_path: str,
+        revision: Optional[str] = None,
     ) -> Optional[bool]:
         """
         Fix incorrectly tied lm_head.weight on older transformers versions.
@@ -465,6 +493,10 @@ class ModelRegistry:
         but ship separate shared.weight and lm_head.weight (the LM head
         diverged during fine-tuning). Older transformers (<5.0) silently
         tie them, overwriting lm_head. This method detects and repairs that.
+
+        *revision* is the revision the weights were loaded from, so the head is
+        re-read from the same files (a lockfile may pin a revision other than
+        the registry's).
         """
         if not (
             hasattr(model, 'lm_head')
@@ -478,7 +510,6 @@ class ModelRegistry:
 
             # Try to download the checkpoint file
             ckpt_path = None
-            revision = get_model_revision(model_path)
             local_only = requires_local_only()
             for filename in ["model.safetensors", "pytorch_model.bin"]:
                 try:
@@ -581,31 +612,63 @@ class ModelRegistry:
             f"Provide a local path via model_map (e.g. Normalizer(lang='{lang}', backend='ufal', model_map={{'{lang}': '/path/to/checkpoint'}}))."
         )
 
+    def resolve(self, model_id: Optional[str], lang: str) -> ResolvedCheckpoint:
+        """
+        The checkpoint, revision and convention this registry would use for
+        *lang* — decided without loading anything.
+
+        Raises:
+            UfalConventionError: The checkpoint has no usable declaration, or
+                its declaration conflicts with what the run loads.
+            FileNotFoundError: ``model_map`` names a directory that does not
+                exist.
+        """
+        return resolve_checkpoint(
+            lang, model_id,
+            model_map=self.model_map,
+            compatibility_map=self.compatibility_map,
+            allow_convention_override=self.allow_convention_override,
+        )
+
     def get_model(self, model_id: Optional[str], lang: str) -> T5ForConditionalGeneration:
         """
         Get a model by its identifier, loading if necessary.
 
-        Uses LRU eviction when the cache is full.
+        The checkpoint, its revision and its convention are resolved first
+        (:meth:`resolve`), before the weights cache is consulted or anything
+        is loaded: a checkpoint without a usable declaration is refused
+        without touching its weights. Uses LRU eviction when the cache is full.
 
         Args:
             model_id: Profile model ID (HF repo name or None for unpublished checkpoints).
             lang: Language code, used for model_map lookup and error messages.
         """
-        # Resolve to an actual path first (may raise for unavailable checkpoints)
-        model_path = self._resolve_model_path(model_id, lang)
-        # A model_map entry naming a local directory must exist: a missing
-        # path would otherwise be read as a Hub repo id and fail obscurely.
-        if _names_a_local_path(model_path) and not os.path.isdir(model_path):
-            raise FileNotFoundError(
-                f"UFAL checkpoint directory {model_path!r} for '{lang}' "
-                f"(model_map) does not exist."
-            )
+        resolved = self.resolve(model_id, lang)
+        model_path = resolved.model
+        revision = resolved.revision
         self._lang_paths[lang] = model_path
 
-        if model_path in self._cache:
-            # Move to end (most recently used)
-            self._cache.move_to_end(model_path)
-            return self._cache[model_path].model
+        cached = self._cache.get(model_path)
+        if cached is not None:
+            if (cached.compat.revision == revision
+                    and cached.compat.convention_source == resolved.convention_source
+                    and (cached.compat.whitespace, cached.compat.target_format,
+                         cached.compat.sentinel_id_0_model)
+                    == (resolved.convention.whitespace,
+                        resolved.convention.target_format,
+                        resolved.convention.sentinel_id_0_model)
+                    and (cached.compat.tokenizer_fallback_repo,
+                         cached.compat.tokenizer_fallback_revision)
+                    == resolved.tokenizer_fallback):
+                # Move to end (most recently used)
+                self._cache.move_to_end(model_path)
+                return cached.model
+            # Same checkpoint name, but a different revision, convention or
+            # base-tokenizer pin: the cached bundle is not the one this run
+            # resolved (and recorded in its binding).
+            self._cache.pop(model_path)
+            self._bundles.pop(id(cached.model), None)
+            del cached
 
         # Evict LRU if cache is full
         while len(self._cache) >= self.max_models:
@@ -619,7 +682,6 @@ class ModelRegistry:
         # Load new model
         logger.info(f"Loading model for '{lang}' from '{model_path}'")
         local_only = requires_local_only()
-        revision = resolve_revision(model_path, resource_id=f"ufal.model.{lang}")
         try:
             model = T5ForConditionalGeneration.from_pretrained(
                 model_path,
@@ -634,12 +696,18 @@ class ModelRegistry:
             offline = _network_off(local_only)
             if offline is None or not _hub_cache_miss(model_path, revision, self.cache_dir):
                 raise
+            if resolved.status == "supported" and not resolved.selected_explicitly:
+                fetch = f"mlnorm download --backend ufal --lang {lang}"
+            else:
+                # mlnorm download offers only the checkpoints enabled through
+                # the language profile.
+                fetch = (f"huggingface_hub.snapshot_download('{model_path}', "
+                         f"revision='{revision}')")
             raise FileNotFoundError(
                 f"UFAL checkpoint {model_path} (revision {revision or 'default'}) "
                 f"for '{lang}' is not in the local cache, and {offline}. Fetch "
-                f"it first with: mlnorm download --backend ufal --lang {lang} "
-                f"(with network access), or point model_map at a local "
-                f"checkpoint directory."
+                f"it first with: {fetch} (with network access), or point "
+                f"model_map at a local checkpoint directory."
             ) from exc
         # Record in run manifest
         manifest = get_current_manifest()
@@ -660,7 +728,7 @@ class ModelRegistry:
         #
         # Fix: if weights ended up tied but shouldn't be, reload lm_head.weight
         # from the checkpoint file directly.
-        repaired = self._fix_tied_lm_head(model, model_path)
+        repaired = self._fix_tied_lm_head(model, model_path, revision)
 
         model.eval()
         model.to(self.device)
@@ -668,10 +736,11 @@ class ModelRegistry:
         # Build this checkpoint's conventions before anything can use it. The
         # bundle is published to the caches only after every step below
         # succeeds, so an exception here leaves no half-built entry behind.
-        tokenizer, tokenizer_source = self._get_or_load_tokenizer(model_path)
+        tokenizer, tokenizer_source = self._get_or_load_tokenizer(
+            model_path, revision, resolved.tokenizer_fallback)
         compat = self._build_compatibility(
             model, model_path, revision, tokenizer, repaired,
-            tokenizer_source=tokenizer_source,
+            tokenizer_source=tokenizer_source, resolved=resolved,
         )
         bundle = ModelBundle(model=model, tokenizer=tokenizer, compat=compat)
 
@@ -694,37 +763,72 @@ class ModelRegistry:
         self, model, model_path: str, revision: Optional[str], tokenizer,
         tied_lm_head_repaired: Optional[bool] = None,
         tokenizer_source: Optional[str] = None,
+        resolved: Optional[ResolvedCheckpoint] = None,
     ) -> ModelCompatibility:
         """
         Establish how this checkpoint must be encoded for and decoded from.
 
-        The sentinel comparison uses ``vocab_size - 1`` as the model's
-        ``<extra_id_0>``, which is the legacy numbering. That is a heuristic
-        about *numbering*, not about the training convention, so it is recorded
-        as such on the returned record rather than being applied registry-wide.
-        An explicit declaration in ``compatibility_map`` always wins.
+        The convention comes from *resolved* — the declaration the resolver
+        chose for this checkpoint and revision. Called without it (a caller
+        that built the model itself), the caller's ``compatibility_map`` entry
+        for *model_path* is used, else the shipped declaration for *model_path*
+        at *revision*; with neither the checkpoint is refused. Nothing is read
+        off ``vocab_size``: that says how many embeddings a checkpoint has, not
+        how it was trained.
+
+        The remap is the only derived part: the tokenizer's ``<extra_id_0>``
+        against the model's declared one.
         """
-        declared = self.compatibility_map.get(model_path, {})
+        if resolved is not None:
+            convention = resolved.convention
+            convention_source = resolved.convention_source
+            package_convention = (resolved.package_convention.to_dict()
+                                  if resolved.convention_source == "override" else None)
+            revision_source = resolved.revision_source
+        else:
+            explicit = validate_compatibility_map(self.compatibility_map).get(model_path)
+            package = package_declaration(model_path, revision)
+            if explicit is not None:
+                convention, convention_source = explicit.convention, "explicit"
+            elif package is not None:
+                convention, convention_source = package.convention, "package"
+            else:
+                raise UfalConventionError(
+                    f"UFAL checkpoint {model_path} (revision {revision or 'unpinned'}): "
+                    f"no convention is declared for it. Declare its whitespace, "
+                    f"target_format and sentinel_id_0_model in compatibility_map.")
+            package_convention = None
+            revision_source = None
 
         tok_id_0 = tokenizer.convert_tokens_to_ids("<extra_id_0>")
-        model_id_0 = declared.get("sentinel_id_0_model")
-        if model_id_0 is None:
-            model_id_0 = model.config.vocab_size - 1
+        model_id_0 = convention.sentinel_id_0_model
+        source = tokenizer_source or self._tokenizer_source
+        sources = self._tokenizer_sources(
+            model_path, revision,
+            resolved.tokenizer_fallback if resolved is not None else None)
+        tokenizer_revision = dict(sources).get(source)
+        fallback_repo, fallback_revision = sources[-1]
 
         needs_remap = tok_id_0 != model_id_0
         compat = ModelCompatibility(
             model_path=model_path,
             revision=revision,
-            tokenizer_source=tokenizer_source or self._tokenizer_source,
+            tokenizer_source=source,
             sentinel_id_0_tokenizer=tok_id_0,
             sentinel_id_0_model=model_id_0,
             needs_sentinel_remap=needs_remap,
             sentinel_remap_offset=(tok_id_0 + model_id_0) if needs_remap else 0,
             sentinel_id_min=min(tok_id_0, model_id_0),
             sentinel_id_max=max(tok_id_0, model_id_0),
-            target_format=declared.get("target_format", "span"),
-            whitespace=declared.get("whitespace", "spaced"),
+            target_format=convention.target_format,
+            whitespace=convention.whitespace,
             tied_lm_head_repaired=tied_lm_head_repaired,
+            tokenizer_revision=tokenizer_revision,
+            revision_source=revision_source,
+            convention_source=convention_source,
+            package_convention=package_convention,
+            tokenizer_fallback_repo=fallback_repo,
+            tokenizer_fallback_revision=fallback_revision,
         )
         if needs_remap:
             logger.info(

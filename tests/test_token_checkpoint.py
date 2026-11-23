@@ -462,8 +462,8 @@ def _old_identity(monkeypatch, value=None):
     import mlnorm.checkpoint as ckpt
     real = ckpt.backend_identity
 
-    def identity(nz, snapshot=None):
-        ident = real(nz, snapshot)
+    def identity(nz, snapshot=None, **kw):
+        ident = real(nz, snapshot, **kw)
         if value is None:
             del ident["versions"]["src_recovery"]
         else:
@@ -519,8 +519,8 @@ def _identity_without(monkeypatch, *fields, **values):
     import mlnorm.checkpoint as ckpt
     real = ckpt.backend_identity
 
-    def identity(nz, snapshot=None):
-        ident = real(nz, snapshot)
+    def identity(nz, snapshot=None, **kw):
+        ident = real(nz, snapshot, **kw)
         for f in fields:
             del ident["versions"][f]
         ident["versions"].update(values)

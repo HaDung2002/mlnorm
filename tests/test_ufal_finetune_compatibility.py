@@ -1,9 +1,9 @@
-"""Bulk declarations and encoding against outputs of the real 5.9.0 collator.
+"""Shipped declarations and encoding against outputs of the real 5.9.0 collator.
 
-The fixture was produced by ufal/data/training_data.py, with its original
-ByT5Tokenizer in the ufal environment. It is independent of mlnorm's encoder.
-Tokenizer tests need torch/transformers and the pinned local cache, not weights
-or network. See docs/UFAL_ID_VI_COMPATIBILITY_VERIFICATION_vi.md.
+The encoding fixture was produced by ufal/data/training_data.py, with its
+original ByT5Tokenizer in the ufal environment. It is independent of mlnorm's
+encoder. Tokenizer tests need torch/transformers and the pinned local cache,
+not weights or network.
 """
 import json
 from pathlib import Path
@@ -11,16 +11,54 @@ from types import SimpleNamespace
 
 import pytest
 
-yaml = pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
-
+from mlnorm.backends.ufal.conventions import PACKAGE_DECLARATIONS
 from mlnorm.bulk_tokens import build_normalizer, build_plan
 from mlnorm.resource_registry import resolve_revision
 
 PROJECT = Path(__file__).resolve().parents[1]
-# The declarations under test (checkpoint, revision, compatibility); see the
-# fixture's header for when it can be removed.
-CONFIG = yaml.safe_load((PROJECT / "tests/data/ufal_bulk_compat_fixture.yaml").read_text())
 REFERENCE = json.loads((PROJECT / "tests/data/ufal_id_vi_training_encoding.json").read_text())
+
+
+def _shipped(model):
+    [declaration] = [d for d in PACKAGE_DECLARATIONS.values() if d.model == model]
+    return declaration
+
+
+def _bulk_model(model, *, own_compatibility):
+    declaration = _shipped(model)
+    entry = {"model": model, "revision": declaration.revision}
+    if own_compatibility:
+        entry["compatibility"] = declaration.convention.to_dict()
+    return entry
+
+
+# A bulk plan's configuration: the original family's convention as the plan
+# default, id/vi with their own declaration, and the generic parameters
+# build_plan and build_normalizer consume. Checkpoints and conventions come
+# from the declarations shipped in the package.
+CONFIG = {
+    "default_compatibility": {"whitespace": "legacy", "target_format": "plain",
+                              "sentinel_id_0_model": 383},
+    "context_policy": {"name": "bounded_target_window_v1", "max_encoded_length": 512,
+                       "oversized_target_action": "block"},
+    "execution": {"enhance": False, "dict_validation": False, "strip_punct": False,
+                  "bias": None, "casing": None, "strict_execution": True,
+                  "require_ids": True, "order": "input", "batch_sentences": 1,
+                  "model_batch_size": 8, "decoder_retry_max_length": 512,
+                  "build_alignment": False},
+    "shard": {"max_records": 1000, "max_slots": 20000},
+    "models": {
+        "nl": _bulk_model("ufal/byt5-small-multilexnorm2021-nl", own_compatibility=False),
+        "id": _bulk_model("hadung1802/ufal-id", own_compatibility=True),
+        "vi": _bulk_model("hadung1802/ufal-vi", own_compatibility=True),
+    },
+    "blocked_models": {},
+}
+
+
+def test_the_bulk_default_is_the_shipped_original_family_convention():
+    shipped = _shipped("ufal/byt5-small-multilexnorm2021-nl")
+    assert shipped.convention.to_dict() == CONFIG["default_compatibility"]
 
 
 @pytest.mark.parametrize("lang", ["id", "vi"])
@@ -31,6 +69,14 @@ def test_bulk_uses_language_declaration_instead_of_legacy_default(lang):
     normalizer = build_normalizer(CONFIG, lang, "cpu")
     backend = normalizer._ensure_backend()
     assert backend._compatibility_map[declaration["model"]] == {
+        "whitespace": "spaced", "target_format": "plain", "sentinel_id_0_model": 259,
+        "revision": declaration["revision"],
+    }
+    # The plan selects the checkpoint explicitly; the runtime resolves the
+    # shipped declaration, not the plan's legacy default.
+    resolved = backend.resolve_checkpoint(lang)
+    assert resolved.selected_explicitly and resolved.convention_source == "package"
+    assert resolved.convention.to_dict() == {
         "whitespace": "spaced", "target_format": "plain", "sentinel_id_0_model": 259,
     }
     assert CONFIG["default_compatibility"] == {
@@ -65,17 +111,20 @@ def test_actual_tokenizer_and_remap_match_training_fixture(lang, monkeypatch):
     from mlnorm.models import Token, TokenKind
 
     monkeypatch.setenv("MLNORM_NETWORK_POLICY", "offline")
-    declaration = CONFIG["models"][lang]
-    path = declaration["model"]
-    registry = ModelRegistry(device="cpu", compatibility_map={path: declaration["compatibility"]})
+    path = CONFIG["models"][lang]["model"]
+    # The shipped declaration, resolved as a run resolves it.
+    registry = ModelRegistry(device="cpu", model_map={lang: path})
+    resolved = registry.resolve(path, lang)
+    assert resolved.convention_source == "package"
     try:
-        tokenizer, origin = registry._get_or_load_tokenizer(path)
+        tokenizer, origin = registry._get_or_load_tokenizer(path, resolved.revision)
     except RuntimeError as exc:
         pytest.skip(f"pinned tokenizer unavailable locally: {exc}")
     # Only the config is needed to exercise the exact runtime remap method.
     model = SimpleNamespace(config=SimpleNamespace(vocab_size=384))
-    compat = registry._build_compatibility(model, path, declaration["revision"],
-                                            tokenizer, tokenizer_source=origin)
+    compat = registry._build_compatibility(model, path, resolved.revision,
+                                            tokenizer, tokenizer_source=origin,
+                                            resolved=resolved)
     registry._bundles[id(model)] = ModelBundle(model, tokenizer, compat)
     assert not compat.needs_sentinel_remap
     assert compat.sentinel_id_0_tokenizer == compat.sentinel_id_0_model == 259

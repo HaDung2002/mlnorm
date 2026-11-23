@@ -739,10 +739,17 @@ class Normalizer:
             self._check_backend_supports(backend, profile.lang)
         check = getattr(backend, "check_requirements", None)
         if callable(check):
+            # Each extra is passed only to a backend that takes it, so a
+            # plugin's older check_requirements() keeps working.
+            kwargs: dict = {}
             if force_token_mode and _accepts_keyword(check, "force_token_mode"):
-                check(force_token_mode=True)
-            else:
-                check()
+                kwargs["force_token_mode"] = True
+            # A backend whose usable configuration depends on the language
+            # (UFAL: the checkpoint and its declared convention) checks it here,
+            # before any input is read.
+            if profile is not None and _accepts_keyword(check, "lang"):
+                kwargs["lang"] = profile.lang
+            check(**kwargs)
 
     # ------------------------------------------------------------------
     # Single-string normalization

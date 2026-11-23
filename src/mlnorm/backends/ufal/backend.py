@@ -62,6 +62,17 @@ class UfalBackend(Backend):
         decoder_retry_max_length: Optional finite output-ID ceiling. Under
             strict execution, retry incomplete selected candidates with a
             doubled decoder budget up to this ceiling; otherwise fail.
+        compatibility_map: Declarations for checkpoints mlnorm ships none
+            for, keyed by checkpoint; each states ``whitespace``,
+            ``target_format`` and ``sentinel_id_0_model`` and, for a Hub
+            checkpoint, the ``revision`` it holds for (a full commit SHA).
+        allow_convention_override: ``True`` lets a ``compatibility_map`` entry
+            replace a shipped convention (experiments only; recorded in the
+            manifest). Must be a boolean.
+
+    A checkpoint is used only with a declared convention — shipped with mlnorm
+    for its exact revision, or given in ``compatibility_map``. See
+    :mod:`mlnorm.backends.ufal.conventions`.
     """
 
     name = "ufal"
@@ -96,11 +107,20 @@ class UfalBackend(Backend):
         oov_penalty: float = -5.0,
         context_policy: Optional[str] = None,
         decoder_retry_max_length: Optional[int] = None,
+        allow_convention_override: bool = False,
     ):
+        from mlnorm.backends.ufal.conventions import (
+            validate_compatibility_map, validate_override_flag,
+        )
+
         if decoder_retry_max_length is not None and (
             type(decoder_retry_max_length) is not int or decoder_retry_max_length < 2
         ):
             raise ValueError("decoder_retry_max_length must be an integer >= 2 or None")
+        # A malformed declaration is a configuration error: report it when the
+        # backend is built, not when a checkpoint is first needed.
+        validate_compatibility_map(compatibility_map)
+        self._allow_convention_override = validate_override_flag(allow_convention_override)
         self._device = device
         self._batch_size = batch_size
         self._model_map = model_map
@@ -134,8 +154,19 @@ class UfalBackend(Backend):
         self._engine = None
         self._dict_validators: dict[str, object] = {}  # per-lang cache
 
-    def check_requirements(self) -> None:
-        """Verify torch/transformers are importable, without loading a model."""
+    def check_requirements(self, lang: Optional[str] = None) -> None:
+        """
+        Verify torch/transformers are importable, without loading a model.
+
+        With *lang*, also resolve the checkpoint that language would use —
+        checkpoint, revision and declared convention — so a checkpoint that
+        cannot be used is refused before any input is read. Nothing is
+        loaded or downloaded.
+
+        Raises:
+            ImportError: torch or transformers is missing.
+            UfalConventionError: *lang*'s checkpoint has no usable declaration.
+        """
         try:
             import torch  # noqa: F401
             import transformers  # noqa: F401
@@ -144,6 +175,54 @@ class UfalBackend(Backend):
                 "The UFAL backend requires torch and transformers. "
                 "Install them with: pip install mlnorm[ufal]"
             ) from exc
+        if lang is not None and lang != "auto":
+            try:
+                self.resolve_checkpoint(lang)
+            except FileNotFoundError:
+                # A missing checkpoint directory is a resource problem,
+                # reported when the checkpoint is first needed (as for a
+                # checkpoint absent from the cache); this check is about
+                # configuration.
+                pass
+
+    def resolve_checkpoint(self, lang: str):
+        """
+        The checkpoint, revision and convention *lang* would use, without
+        loading anything. See :func:`mlnorm.backends.ufal.conventions.resolve_checkpoint`.
+        """
+        from mlnorm.backends.ufal.conventions import resolve_checkpoint
+
+        return resolve_checkpoint(
+            lang, get_profile(lang).model,
+            model_map=self._model_map,
+            compatibility_map=self._compatibility_map,
+            allow_convention_override=self._allow_convention_override,
+        )
+
+    def binding_identity(self, lang: str) -> dict:
+        """
+        What decides this backend's output for *lang*, for a checkpoint binding.
+
+        The backend configuration a user passes does not say which convention
+        a run used: two runs with the same (or no) configuration can use
+        different conventions once the shipped declarations change. A resumed
+        run is compatible only if this record is unchanged.
+
+        For ``"auto"`` the record covers every profile language: the one each
+        would use, or ``{"refused": true}`` for one that cannot be used.
+        """
+        from mlnorm.backends.ufal.conventions import UfalConventionError
+        from mlnorm.profiles import SUPPORTED_LANGUAGES
+
+        if lang != "auto":
+            return self.resolve_checkpoint(lang).identity()
+        out: dict = {}
+        for code in SUPPORTED_LANGUAGES:
+            try:
+                out[code] = self.resolve_checkpoint(code).identity()
+            except UfalConventionError:
+                out[code] = {"refused": True}
+        return {"auto": out}
 
     def _ensure_engine(self):
         """Lazily initialize ModelRegistry and InferenceEngine."""
@@ -161,6 +240,7 @@ class UfalBackend(Backend):
                 model_map=self._model_map or {},
                 cache_dir=self._cache_dir,
                 compatibility_map=self._compatibility_map,
+                allow_convention_override=self._allow_convention_override,
             )
             self._engine = InferenceEngine(
                 registry=self._registry,
@@ -174,10 +254,9 @@ class UfalBackend(Backend):
         """Pre-load the checkpoint for a language (optional, idempotent)."""
         engine = self._ensure_engine()
         profile = get_profile(lang)
-        model_path = self._registry._resolve_model_path(profile.model, lang)
         self._registry.get_model(profile.model, lang)
         self._loaded_langs.add(lang)
-        self._lang_model_path[lang] = model_path
+        self._lang_model_path[lang] = self._registry.model_path_for_lang(lang)
 
     def loaded_languages(self) -> list[str]:
         """
@@ -230,13 +309,24 @@ class UfalBackend(Backend):
             "kind": "checkpoint",
             "path": path,
             "revision": compat.get("revision"),
+            "revision_source": compat.get("revision_source"),
             "tokenizer_source": compat.get("tokenizer_source"),
+            "tokenizer_revision": compat.get("tokenizer_revision"),
             "sentinel_id_0_tokenizer": compat.get("sentinel_id_0_tokenizer"),
             "sentinel_id_0_model": compat.get("sentinel_id_0_model"),
             "needs_sentinel_remap": compat.get("needs_sentinel_remap"),
             "target_format": compat.get("target_format"),
             "whitespace": compat.get("whitespace"),
+            # "package", "explicit" or "override"; with an override, the
+            # shipped convention it replaced, so an experiment's manifest
+            # shows both the default and what actually ran.
+            "convention_source": compat.get("convention_source"),
+            "package_convention": compat.get("package_convention"),
+            # The base tokenizer this checkpoint would fall back to — the
+            # same pair the checkpoint binding records.
+            "tokenizer_fallback": compat.get("tokenizer_fallback"),
             "tied_lm_head_repaired": compat.get("tied_lm_head_repaired"),
+            "context_policy": self._context_policy,
             "decoder_max_length_initial": get_profile(lang).decoder_max_length,
             "decoder_retry_max_length": self._decoder_retry_max_length,
             "decoder_retry_policy": (

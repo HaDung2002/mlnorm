@@ -447,7 +447,11 @@ def resolve_revision(
     """Resolve the revision to use for a given repo.
 
     Resolution order:
-      1. Active lockfile (if present and has an entry for this resource).
+      1. Active lockfile, if it has an entry for this resource **that pins
+         this repository**. Entries are keyed by resource ID, so when a
+         caller loads another repository under the same resource (e.g. a
+         ``model_map`` override), the entry pins weights the caller does not
+         load and is not applied.
       2. Registry constants (UFAL_MODEL_REVISIONS, TOKENIZER_REVISION, etc).
       3. None (unknown repo — caller decides what to do).
 
@@ -458,9 +462,9 @@ def resolve_revision(
     # 1. Check lockfile
     lockfile = load_active_lockfile()
     if lockfile is not None and resource_id is not None:
-        rev = lockfile.get_revision(resource_id)
-        if rev is not None:
-            return rev
+        entry = lockfile.resources.get(resource_id)
+        if entry is not None and entry.repo_id == repo_id:
+            return entry.revision
 
     # 2. Check registry constants
     if repo_id == RESOURCE_REPO_ID:

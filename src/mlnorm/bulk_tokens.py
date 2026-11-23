@@ -358,7 +358,7 @@ def source_hashes() -> dict:
     names = [
         "bulk_tokens.py", "runners.py", "normalizer.py", "postprocessor.py",
         "backends/ufal/backend.py", "backends/ufal/inference.py",
-        "backends/ufal/input_construction.py",
+        "backends/ufal/input_construction.py", "backends/ufal/conventions.py",
     ]
     out = {}
     for name in names:
@@ -886,8 +886,16 @@ def build_normalizer(plan: dict, lang: str, device: str):
             f"checkpoint's convention decides how its input is encoded and how "
             f"its output is read; it is refused rather than defaulted."
         )
+    declaration = dict(default)
+    if declared.get("revision"):
+        # Bound to the planned revision: the runtime refuses the declaration
+        # if the checkpoint now resolves to other weights.
+        declaration["revision"] = declared["revision"]
     backend_config = {
-        "compatibility_map": {declared["model"]: dict(default)},
+        # The plan names the checkpoint for each language, so the run selects
+        # it explicitly rather than through the language profile.
+        "model_map": {lang: declared["model"]},
+        "compatibility_map": {declared["model"]: declaration},
         "max_encoded_length": plan.get("max_encoded_length"),
         "context_policy": CONTEXT_POLICY_VERSION,
         "enhance": bool(execution.get("enhance", False)),

@@ -548,7 +548,8 @@ def _run_normalize_tokens(args: argparse.Namespace) -> None:
             checkpoint=checkpoint, resume_checkpoint=resume_checkpoint,
             checkpoint_identity={
                 "backend": backend_identity(
-                    nz, _backend_config_snapshot(getattr(args, "backend_config", None))),
+                    nz, _backend_config_snapshot(getattr(args, "backend_config", None)),
+                    lang=args.lang),
                 # Options that change predictions; device/paths do not.
                 "normalizer": {name: getattr(args, name) for name in (
                     "backend", "bias", "casing", "abstain_below", "abstain_margin",

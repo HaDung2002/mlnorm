@@ -674,7 +674,7 @@ def normalize_tokens_file(
                 "batch_tokens": batch_tokens,
             },
             "identity": (checkpoint_identity if checkpoint_identity is not None
-                         else backend_identity(nz)),
+                         else backend_identity(nz, lang=effective_lang)),
         }
         if resume_checkpoint is not None:
             # Verified before anything is written or inferred.

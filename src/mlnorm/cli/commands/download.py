@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from typing import Optional
 
 
 def _add_download_args(parser: argparse.ArgumentParser) -> None:
@@ -97,13 +98,24 @@ def _download_backend(args: argparse.Namespace) -> None:
 
 
 def _download_ufal(args: argparse.Namespace) -> None:
-    from mlnorm.profiles import SUPPORTED_LANGUAGES, get_profile
-    from mlnorm.resource_registry import (
-        TOKENIZER_REPO_ID,
-        TOKENIZER_REVISION,
-        get_model_revision,
-    )
+    """
+    Fetch the UFAL checkpoints the runtime would use, at the revisions it
+    would load.
 
+    Each language's checkpoint is resolved exactly as a run resolves it
+    (:func:`mlnorm.backends.ufal.conventions.resolve_checkpoint`). One the
+    runtime would refuse — no declared convention for its revision, not
+    enabled through the language profile in this release, or no pinned
+    revision — is not downloaded: named with ``--lang``, the command stops
+    with the reason before downloading anything; in the default
+    all-languages download it is skipped with the reason.
+    """
+    from mlnorm.backends.ufal.conventions import (
+        UfalConventionError, resolve_checkpoint, resolve_tokenizer_fallback,
+    )
+    from mlnorm.profiles import SUPPORTED_LANGUAGES, get_profile
+
+    named = bool(args.lang)
     langs = args.lang or SUPPORTED_LANGUAGES
 
     # Validate languages
@@ -116,15 +128,36 @@ def _download_ufal(args: argparse.Namespace) -> None:
             )
             sys.exit(1)
 
-    # Collect models to download
+    # The base tokenizer every checkpoint may fall back to, at the commit a
+    # run would load. A pin that is not a commit stops the command: it would
+    # otherwise make every language look refused.
+    try:
+        tokenizer_repo, tokenizer_revision, _ = resolve_tokenizer_fallback()
+    except UfalConventionError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    # Collect models to download: only what a run would accept, at the
+    # revision it would load.
     models_to_download: list[tuple[str, str, str]] = []  # (lang, repo_id, revision)
+    refused: list[tuple[str, Optional[str], str]] = []    # (lang, repo_id, reason)
     for lang in langs:
         profile = get_profile(lang)
-        if profile.model is None:
-            print(f"  Warning: no model checkpoint for {lang}, skipping.")
+        try:
+            resolved = resolve_checkpoint(lang, profile.model)
+        except UfalConventionError as exc:
+            refused.append((lang, profile.model, exc.reason))
             continue
-        revision = get_model_revision(profile.model) or "main"
-        models_to_download.append((lang, profile.model, revision))
+        models_to_download.append((lang, resolved.model, resolved.revision))
+
+    if refused and named:
+        print("Error: not downloading UFAL checkpoints that mlnorm would refuse "
+              "to run:", file=sys.stderr)
+        for lang, repo_id, reason in refused:
+            print(f"  {lang}: {repo_id or '(none)'}: {reason}", file=sys.stderr)
+        sys.exit(1)
+    for lang, repo_id, reason in refused:
+        print(f"  Skipping {lang} ({repo_id or 'no checkpoint'}): {reason}.")
 
     if not models_to_download:
         print("No models to download.")
@@ -132,18 +165,18 @@ def _download_ufal(args: argparse.Namespace) -> None:
 
     failures: list[str] = []
 
-    # Download tokenizer first
-    print(f"Downloading base tokenizer ({TOKENIZER_REPO_ID})...")
+    # Download tokenizer first, at the revision a run resolves it to.
+    print(f"Downloading base tokenizer ({tokenizer_repo})...")
     try:
         from transformers import AutoTokenizer
         AutoTokenizer.from_pretrained(
-            TOKENIZER_REPO_ID,
-            revision=TOKENIZER_REVISION,
+            tokenizer_repo,
+            revision=tokenizer_revision,
             use_fast=False,
             cache_dir=args.cache_dir,
             force_download=args.force,
         )
-        print(f"  tokenizer: {TOKENIZER_REPO_ID} (revision={TOKENIZER_REVISION})")
+        print(f"  tokenizer: {tokenizer_repo} (revision={tokenizer_revision})")
     except ImportError:
         print(
             "Error: transformers is required to download UFAL models. "

@@ -42,6 +42,9 @@ class EffectiveConfig:
     casing: str
     enhance: bool
     backend_config: dict = field(default_factory=dict)
+    #: Where the convention came from: package, explicit or override — the
+    #: same answer the runtime gives for this configuration.
+    convention_source: Optional[str] = None
 
     def to_dict(self) -> dict:
         data = {k: v for k, v in self.__dict__.items()}
@@ -68,7 +71,13 @@ def resolve_effective_config(
     describe a different run than the one that executes.
 
     ``dict_validation`` implies ``enhance``, mirroring the CLI's own rule.
+
+    The checkpoint, revision and convention come from the runtime's own
+    resolver (:func:`mlnorm.backends.ufal.conventions.resolve_checkpoint`), so
+    this report and the run agree — including refusing a checkpoint without a
+    usable declaration.
     """
+    from mlnorm.backends.ufal.conventions import UfalConventionError, resolve_checkpoint
     from mlnorm.profiles import get_profile
 
     cfg = dict(backend_config or {})
@@ -88,14 +97,23 @@ def resolve_effective_config(
     effective_casing = casing or base.casing
     profile = get_profile(lang, bias=effective_bias, casing=effective_casing)
 
-    compat = (cfg.get("compatibility_map") or {}).get(profile.model, {})
+    try:
+        resolved = resolve_checkpoint(
+            lang, profile.model,
+            model_map=cfg.get("model_map"),
+            compatibility_map=cfg.get("compatibility_map"),
+            allow_convention_override=cfg.get("allow_convention_override", False),
+        )
+    except (UfalConventionError, FileNotFoundError) as exc:
+        raise PreflightError(str(exc)) from None
     return EffectiveConfig(
         lang=lang,
-        model=profile.model,
-        revision=None,
-        whitespace=compat.get("whitespace", "spaced"),
-        target_format=compat.get("target_format", "plain"),
-        sentinel_id_0_model=compat.get("sentinel_id_0_model"),
+        model=resolved.model,
+        revision=resolved.revision,
+        whitespace=resolved.convention.whitespace,
+        target_format=resolved.convention.target_format,
+        sentinel_id_0_model=resolved.convention.sentinel_id_0_model,
+        convention_source=resolved.convention_source,
         strip_punct=bool(strip_punct),
         max_encoded_length=cfg.get("max_encoded_length"),
         batch_size=effective_batch,
@@ -132,7 +150,10 @@ def resolve_and_check_revision(config: EffectiveConfig, expected: Optional[str] 
     """
     from mlnorm.resource_registry import resolve_revision
 
-    revision = resolve_revision(config.model, resource_id=f"ufal.model.{config.lang}")
+    # resolve_effective_config() already resolved the revision the way the
+    # runtime does; recompute only for a config built some other way.
+    revision = config.revision or resolve_revision(
+        config.model, resource_id=f"ufal.model.{config.lang}")
     if not revision:
         raise PreflightError(f"{config.model} has no pinned revision")
     if expected and revision != expected:
@@ -192,8 +213,10 @@ def load_tokenizer(config: EffectiveConfig):
     registry = ModelRegistry(
         device="cpu",
         compatibility_map=config.backend_config.get("compatibility_map"),
+        allow_convention_override=config.backend_config.get(
+            "allow_convention_override", False),
     )
-    tokenizer, source = registry._get_or_load_tokenizer(config.model)
+    tokenizer, source = registry._get_or_load_tokenizer(config.model, config.revision)
     sentinel_0 = tokenizer.convert_tokens_to_ids("<extra_id_0>")
     sentinel_1 = tokenizer.convert_tokens_to_ids("<extra_id_1>")
     return tokenizer, {

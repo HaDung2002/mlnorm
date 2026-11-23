@@ -88,6 +88,25 @@ def _versions(binding: Any) -> Optional[dict]:
     return versions if isinstance(versions, dict) else None
 
 
+def _backend_identity_of(binding: Any) -> Optional[dict]:
+    """The backend identity in a binding: identity.backend (CLI) or identity."""
+    identity = binding.get("identity") if isinstance(binding, dict) else None
+    if isinstance(identity, dict) and isinstance(identity.get("backend"), dict):
+        identity = identity["backend"]
+    return identity if isinstance(identity, dict) else None
+
+
+def _predates_effective_identity(stored: Any, current: Any) -> bool:
+    """
+    True when the run records what its backend will actually use
+    (``effective``) and the checkpoint, written before that was recorded, does
+    not: the saved slots' checkpoint and convention cannot be confirmed.
+    """
+    stored_id, current_id = _backend_identity_of(stored), _backend_identity_of(current)
+    return (current_id is not None and "effective" in current_id
+            and stored_id is not None and "effective" not in stored_id)
+
+
 def _apply_transitions(stored: Any, current: dict) -> tuple[dict, list[dict]]:
     """*current* with each allowed transition from *stored* undone, and the list applied."""
     stored_v, current_v = _versions(stored), _versions(current)
@@ -128,7 +147,8 @@ def file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def backend_identity(nz, config_snapshot: Optional[dict] = None) -> dict:
+def backend_identity(nz, config_snapshot: Optional[dict] = None, *,
+                     lang: Optional[str] = None) -> dict:
     """
     The backend's output-affecting settings, for the binding.
 
@@ -138,6 +158,13 @@ def backend_identity(nz, config_snapshot: Optional[dict] = None) -> dict:
     versions are included: a new prompt makes old and new answers
     incompatible. Source code is deliberately not hashed — resuming after a
     bug fix is the point.
+
+    With *lang*, a backend that can say what it will actually use for that
+    language (``binding_identity(lang)``; UFAL: checkpoint, revision and
+    declared convention) adds it as ``effective``. The configuration a user
+    passes cannot say this: with no configuration at all, the checkpoint
+    convention still comes from mlnorm's declarations, which can change
+    between versions.
     """
     backend = nz._ensure_backend()
     cfg = getattr(backend, "cfg", None)
@@ -152,6 +179,9 @@ def backend_identity(nz, config_snapshot: Optional[dict] = None) -> dict:
         config = None
     identity: dict = {"backend": getattr(backend, "name", type(backend).__name__),
                       "config": config}
+    effective = getattr(backend, "binding_identity", None)
+    if lang is not None and callable(effective):
+        identity["effective"] = effective(lang)
     if identity["backend"] == "llm":
         from mlnorm.backends.llm.parsing import (
             TOKEN_SCHEMA_VERSION, TOKEN_TARGET_SCHEMA_VERSION,
@@ -256,6 +286,13 @@ def read_checkpoint(path: str, binding: dict, *, partial: bool = False) -> Commi
             f"expected {CHECKPOINT_FORMAT!r}")
     current, transitions = _apply_transitions(header.get("binding"), _jsonable(binding))
     changed = _differences(header.get("binding"), current, partial=partial)
+    if changed and _predates_effective_identity(header.get("binding"), current):
+        raise CheckpointError(
+            f"checkpoint {path} does not record which checkpoint, revision and "
+            f"convention produced its slots (it was written by an earlier "
+            f"mlnorm), so this run cannot confirm that resuming it would be "
+            f"consistent. Start a fresh run with a new checkpoint and output "
+            f"path; this checkpoint and its output are left as they are.")
     if changed:
         raise CheckpointError(
             f"checkpoint {path} is incompatible with this run: "

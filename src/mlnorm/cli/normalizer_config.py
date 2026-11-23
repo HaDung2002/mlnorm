@@ -506,11 +506,13 @@ def resource_error(exc: BaseException):
     """
     The message to print for a resource a backend could not load when it
     first needed it — a dictionary or checkpoint that is missing, or a
-    dictionary its policy refuses — or None for any other exception, which
-    the command lets propagate. Loading stays lazy: a resource is only
-    needed (and only reported) once the backend is asked to use it.
+    dictionary its policy refuses, or a UFAL checkpoint without a usable
+    declared convention — or None for any other exception, which the command
+    lets propagate. Loading stays lazy: a resource is only needed (and only
+    reported) once the backend is asked to use it.
     """
+    from mlnorm.backends.ufal.conventions import UfalConventionError
     from mlnorm.dict_provenance import ContaminatedArtifactError
-    if isinstance(exc, (FileNotFoundError, ContaminatedArtifactError)):
+    if isinstance(exc, (FileNotFoundError, ContaminatedArtifactError, UfalConventionError)):
         return str(exc)
     return None

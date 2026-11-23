@@ -8,28 +8,29 @@ MLNorm 0.1 is in development. Install it from a checkout of this repository.
 
 A profile sets the tokenizer and casing for a language and names the UFAL checkpoint used by default. A profile existing does not mean the language is verified end to end:
 
-- **Original checkpoints** (MultiLexNorm 2021, released by ÚFAL): the input/output convention of the default API and CLI is still being verified for 0.1, including separate evidence for the code-switched `iden` and `trde`.
-- **Pending verification** (`id`, `vi`, `ja`, `ko`, `th`): fine-tuned checkpoints whose support in 0.1 depends on verification and on their release terms. For `ja`, `ko` and `th`, the encoding convention has not been verified yet.
+- **Declared** (the twelve original MultiLexNorm 2021 checkpoints, released by ÚFAL): mlnorm ships the input/output convention for the pinned revision, so the default API and CLI use it. The code-switched `iden` and `trde` were each checked on their own before being declared.
+- **Convention pending** (`ja`, `ko`, `th`): no convention is declared yet, so the UFAL backend refuses these checkpoints rather than guessing one.
+- **Explicit selection only** (`id`, `vi`): fine-tuned checkpoints with a declared convention whose support in 0.1 depends on verification and on their release terms. They are not used through the profile and not offered by `mlnorm download`; select one explicitly to try it, e.g. `model_map={"vi": "hadung1802/ufal-vi"}`.
 
 | Code | Language | Tokenizer | Lowercase | UFAL checkpoint | Status |
 |------|----------|-----------|-----------|-----------------|--------|
-| en | English | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-en` | Original |
-| es | Spanish | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-es` | Original |
-| hr | Croatian | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-hr` | Original |
-| da | Danish | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-da` | Original |
-| de | German | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-de` | Original |
-| it | Italian | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-it` | Original |
-| nl | Dutch | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-nl` | Original |
-| sl | Slovenian | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-sl` | Original |
-| sr | Serbian | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-sr` | Original |
-| tr | Turkish | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-tr` | Original |
-| iden | Indonesian-English | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-iden` | Original |
-| trde | Turkish-German | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-trde` | Original |
-| id | Indonesian | whitespace_social | No | [`hadung1802/ufal-id`](https://huggingface.co/hadung1802/ufal-id) | Pending verification |
-| vi | Vietnamese | whitespace_social | No | [`hadung1802/ufal-vi`](https://huggingface.co/hadung1802/ufal-vi) | Pending verification |
-| ja | Japanese | ja_sudachi | No | [`hadung1802/ufal-ja`](https://huggingface.co/hadung1802/ufal-ja) | Pending verification |
-| ko | Korean | ko_eojeol | No | [`hadung1802/ufal-ko`](https://huggingface.co/hadung1802/ufal-ko) | Pending verification |
-| th | Thai | thai_newmm | No | [`hadung1802/ufal-th`](https://huggingface.co/hadung1802/ufal-th) | Pending verification |
+| en | English | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-en` | Declared |
+| es | Spanish | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-es` | Declared |
+| hr | Croatian | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-hr` | Declared |
+| da | Danish | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-da` | Declared |
+| de | German | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-de` | Declared |
+| it | Italian | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-it` | Declared |
+| nl | Dutch | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-nl` | Declared |
+| sl | Slovenian | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-sl` | Declared |
+| sr | Serbian | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-sr` | Declared |
+| tr | Turkish | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-tr` | Declared |
+| iden | Indonesian-English | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-iden` | Declared |
+| trde | Turkish-German | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-trde` | Declared |
+| id | Indonesian | whitespace_social | No | [`hadung1802/ufal-id`](https://huggingface.co/hadung1802/ufal-id) | Explicit selection only |
+| vi | Vietnamese | whitespace_social | No | [`hadung1802/ufal-vi`](https://huggingface.co/hadung1802/ufal-vi) | Explicit selection only |
+| ja | Japanese | ja_sudachi | No | [`hadung1802/ufal-ja`](https://huggingface.co/hadung1802/ufal-ja) | Convention pending |
+| ko | Korean | ko_eojeol | No | [`hadung1802/ufal-ko`](https://huggingface.co/hadung1802/ufal-ko) | Convention pending |
+| th | Thai | thai_newmm | No | [`hadung1802/ufal-th`](https://huggingface.co/hadung1802/ufal-th) | Convention pending |
 
 The MFR and LLM backends use the same profiles for tokenization but not these checkpoints. Raw Japanese and Thai text needs a segmenter (`japanese` or `japanese-sudachi`, `thai` extras); pre-tokenized input does not.
 
@@ -61,6 +62,8 @@ The core package depends only on `huggingface_hub` and runs the MFR and Cascade 
 **Upgrading code that relied on the old UFAL default.** Earlier versions used the UFAL backend when none was named. Name it now: `Normalizer("en")` becomes `Normalizer("en", backend="ufal")`, and CLI commands such as `mlnorm normalize --lang en --input posts.txt` gain `--backend ufal`.
 
 **Upgrading LLM configurations.** The LLM backend now needs `provider` and `model` in its configuration and runs in token mode unless `mode: string` is set, so its limits (`context_window_tokens`, `max_output_tokens`) are required too, except with the `huggingface` provider. A `normalize-tokens` checkpoint written with a configuration that left out `mode` recorded `mode: string` and does not resume under the new default; add `mode: string` to that configuration to resume it (`normalize-tokens` uses the token protocol either way), or start a new run with a new checkpoint path.
+
+**Upgrading UFAL configurations.** UFAL no longer falls back to a guessed convention: a checkpoint without a declared one is refused before its weights are loaded (see [Backends and resources](#backends-and-resources)). A `compatibility_map` entry must now state `whitespace`, `target_format` and `sentinel_id_0_model` together, and a checkpoint loaded from a local directory needs one. A `normalize-tokens` checkpoint written by an earlier version does not record which checkpoint, revision and convention produced its slots, so it cannot be resumed; start a new run with a new checkpoint and output path.
 
 **Upgrading `dict-build` commands.** `dict-build` now builds under `--observation-policy context_free_v1` by default when the sources are given as flags; pass `--observation-policy independent` to keep the old rules, for example to extend a `--base` built that way. A `--config` file sets each source's settings itself: its `multilexnorm` source still defaults to `observation_policy: independent`, so set `observation_policy: context_free_v1` there to get the new default. A `--base` path that does not exist is an error. Without `--sources` it uses only the sources whose input you give (`--data-dir`/`--train`, `--wortschatz-dir`, `--hunspell-dir`, `--user-lexicon`, `--llm-dict-dir`/`--llm-dict`), and an input path that does not exist is an error.
 
@@ -106,7 +109,7 @@ mlnorm normalize --lang en --backend mfr --backend-config mfr.yaml --input posts
 ## Backends and resources
 
 - **MFR** (core). Most-frequent-replacement lookup in a normalization dictionary (`*.normdict.json`), set with `normdict_paths` or `normdict_dir`. An explicitly configured path always takes precedence over a downloaded resource. Build dictionaries with `mlnorm dict-build` and check them with `mlnorm dict-verify --strict`.
-- **UFAL** (`ufal` extra). ByT5 checkpoints listed under [Language profiles](#language-profiles), with their verification status, at pinned revisions, downloaded from the Hugging Face Hub on first use and cached. To run offline, fetch them first, e.g. `mlnorm download --backend ufal --lang en`.
+- **UFAL** (`ufal` extra). ByT5 checkpoints listed under [Language profiles](#language-profiles), with their verification status, at pinned revisions, downloaded from the Hugging Face Hub on first use and cached. To run offline, fetch them first, e.g. `mlnorm download --backend ufal --lang en`; it fetches only the checkpoints the profiles enable. A checkpoint runs only with the convention declared for its exact revision (how whitespace sits around the input's sentinel tokens, the target format, and the model's `<extra_id_0>` ID); nothing is inferred from the checkpoint's files. For a checkpoint mlnorm declares none for — a local directory given through `model_map`, another revision, or a profile marked "Convention pending" — state it in the backend configuration: `compatibility_map: {<checkpoint>: {whitespace: ..., target_format: ..., sentinel_id_0_model: ..., revision: ...}}`, where `revision` is the full commit SHA the declaration holds for (a branch or tag such as `main` is refused; no `revision` for a local directory). Lockfile pins must be commit SHAs too. A declaration that contradicts a shipped one is refused unless `allow_convention_override: true` is set, which the run manifest records.
 - **LLM** (`llm` extra). OpenAI-compatible chat APIs, including local servers. The configuration names `provider` and `model`. The default token mode answers each token slot by address and fails a run with unanswered slots rather than copying them; it needs the model's `context_window_tokens` and `max_output_tokens` (the `huggingface` provider reads them from the model), checked before any input is read. `mode: string` (whole-sentence rewrite) is opt-in. The API key comes from the provider's environment variable (e.g. `OPENAI_API_KEY`) or an `api_key_file`; never commit a key. The CLI takes LLM settings through `--backend-config`; the `llm` extra installs the PyYAML it reads with, so no separate `yaml` extra is needed.
 - **Cascade** (core). Runs backends in order, e.g. a confident MFR lookup first and another backend for the rest.
 

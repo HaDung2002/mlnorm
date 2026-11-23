@@ -215,14 +215,28 @@ class TestModelCompatibility:
         assert registry.remap_input_ids(ids, model_a).tolist() == [[383, 5]]
         assert registry.remap_input_ids(ids, model_b).tolist() == [[259, 5]]
 
-    def test_declared_target_format_wins(self):
+    def test_a_complete_declaration_is_kept(self):
         from mlnorm.backends.ufal.inference import ModelRegistry
 
         registry = ModelRegistry(
             device="cpu",
-            compatibility_map={"ufal/xx": {"target_format": "plain"}},
+            compatibility_map={"ufal/xx": {
+                "whitespace": "spaced", "target_format": "plain",
+                "sentinel_id_0_model": 259}},
         )
         assert registry.compatibility_map["ufal/xx"]["target_format"] == "plain"
+
+    @pytest.mark.parametrize("entry, needs", [
+        ({"target_format": "plain"}, "whitespace, sentinel_id_0_model"),
+        ({"whitespace": "legacy", "target_format": "plain"}, "sentinel_id_0_model"),
+    ])
+    def test_a_partial_declaration_is_refused(self, entry, needs):
+        """The missing half of a convention would otherwise be guessed."""
+        from mlnorm.backends.ufal.conventions import UfalConventionError
+        from mlnorm.backends.ufal.inference import ModelRegistry
+
+        with pytest.raises(UfalConventionError, match=f"declares no {needs}"):
+            ModelRegistry(device="cpu", compatibility_map={"ufal/xx": entry})
 
 
 # ---------------------------------------------------------------------------
@@ -583,19 +597,30 @@ class TestTokenizerIsPerCheckpoint:
 
 
 class TestCompatibilityIsConfigurable:
+    DECLARATION = {"whitespace": "legacy", "target_format": "plain",
+                   "sentinel_id_0_model": 383}
+
     def test_backend_accepts_a_compatibility_map(self):
-        backend = UfalBackend(
-            compatibility_map={"ufal/de": {"target_format": "plain"}},
-        )
+        backend = UfalBackend(compatibility_map={"ufal/de": dict(self.DECLARATION)})
         assert backend._compatibility_map["ufal/de"]["target_format"] == "plain"
 
     def test_backend_config_route_works(self):
         from mlnorm.backend import make_backend
 
         backend = make_backend(
-            "ufal", compatibility_map={"ufal/de": {"whitespace": "legacy"}},
+            "ufal", compatibility_map={"ufal/de": dict(self.DECLARATION)},
         )
         assert backend._compatibility_map["ufal/de"]["whitespace"] == "legacy"
+
+    def test_a_malformed_declaration_is_refused_when_the_backend_is_built(self):
+        from mlnorm.backends.ufal.conventions import UfalConventionError
+
+        with pytest.raises(UfalConventionError, match="unknown key"):
+            UfalBackend(compatibility_map={"ufal/de": {**self.DECLARATION, "vocab": 384}})
+        with pytest.raises(UfalConventionError, match="whitespace must be one of"):
+            UfalBackend(compatibility_map={"ufal/de": {**self.DECLARATION, "whitespace": "tight"}})
+        with pytest.raises(UfalConventionError, match="sentinel_id_0_model must be"):
+            UfalBackend(compatibility_map={"ufal/de": {**self.DECLARATION, "sentinel_id_0_model": True}})
 
     def test_legacy_strips_whitespace_on_both_sides(self):
         """
@@ -1160,7 +1185,10 @@ class TestCheckpointAvailabilityMessages:
         if where == "local-directory":
             ckpt = tmp_path / "ckpt"
             ckpt.mkdir()
-            nz = Normalizer("en", backend="ufal", model_map={"en": str(ckpt)})
+            nz = Normalizer("en", backend="ufal", model_map={"en": str(ckpt)},
+                            backend_config={"compatibility_map": {str(ckpt): {
+                                "whitespace": "spaced", "target_format": "plain",
+                                "sentinel_id_0_model": 259}}})
         else:
             monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache",
                                 lambda *a, **k: str(tmp_path / "config.json"))
