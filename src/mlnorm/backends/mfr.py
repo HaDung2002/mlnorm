@@ -15,6 +15,7 @@ re-exported here for backward compatibility.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 from typing import Optional
@@ -35,6 +36,7 @@ from mlnorm.backends.mfr_table import (
     iter_norm_pairs,
     load_mfr_provenance,
     load_mfr_table,
+    parse_mfr_table,
     save_mfr_table,
 )
 from mlnorm.dict_provenance import (
@@ -65,6 +67,22 @@ EMPTY_TARGET_BLOCKED_SOURCE = "empty_target_blocked"
 # ---------------------------------------------------------------------------
 # MfrBackend
 # ---------------------------------------------------------------------------
+
+class ArtifactChangedError(RuntimeError):
+    """An artifact's content differs from what the run recorded for it."""
+
+
+# Recorded for a language that had no artifact when a binding was made.
+_NO_ARTIFACT = "(none)"
+
+
+def _file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
 
 @register_backend("mfr")
 class MfrBackend(Backend):
@@ -189,6 +207,11 @@ class MfrBackend(Backend):
         self._provenances: dict[str, Optional[BuildProvenance]] = {}
         self._verdicts: dict[str, ArtifactVerdict] = {}
         self._observation_policies: dict[str, Optional[str]] = {}
+        # SHA-256 of the bytes each loaded artifact was read from, and the
+        # digest a checkpoint binding recorded for a language before its
+        # artifact was loaded (configuration_identity()).
+        self._artifact_sha256: dict[str, str] = {}
+        self._bound_sha256: dict[str, str] = {}
 
     def _bundled_normdict_path(self, lang: str) -> Optional[str]:
         """Path to a downloaded ``{lang}.normdict.json`` resource, if present."""
@@ -299,6 +322,23 @@ class MfrBackend(Backend):
             return
 
         kind, path = self._resolve_artifact(lang)
+        # Read once: the digest and the table come from the same bytes, so the
+        # digest names the content actually loaded even if the file changes
+        # (or is swapped and swapped back) under the same path meanwhile.
+        with open(path, "rb") as f:
+            raw_bytes = f.read()
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        bound = self._bound_sha256.get(lang)
+        if bound is not None and digest != bound:
+            then = ("no artifact" if bound == _NO_ARTIFACT
+                    else f"SHA-256 {bound[:12]}…")
+            raise ArtifactChangedError(
+                f"MFR artifact '{path}' for '{lang}' changed after this run "
+                f"recorded it ({then} then, SHA-256 {digest[:12]}… now); the "
+                f"run's checkpoint binding would name a dictionary it did not "
+                f"use. Start the run again, or call reload('{lang}') to adopt "
+                f"the new file outside a run."
+            )
 
         # Everything below builds locals only. See the docstring: committing a
         # table before verification finished is what let a failed strict load
@@ -308,17 +348,17 @@ class MfrBackend(Backend):
             from mlnorm.dictionary import NormDict
             # Loaded unverified, then verified once here, so the verdict is
             # available to describe_source() instead of only being logged.
-            nd = NormDict.load(path, verify=False)
+            nd = NormDict.from_bytes(raw_bytes, path, verify=False)
             table = nd.to_mfr_table()
             provenance = nd.provenance
             n_entries = len(nd.entries)
         else:
-            table = load_mfr_table(path)
-            raw = load_mfr_provenance(path)
+            table, raw = parse_mfr_table(raw_bytes, path)
             provenance = (
                 BuildProvenance.from_dict(raw) if isinstance(raw, dict) else None
             )
             n_entries = len(table)
+        del raw_bytes                     # parsed; the file can be large
 
         verdict = verify_provenance(
             provenance,
@@ -363,6 +403,7 @@ class MfrBackend(Backend):
         self._provenances[lang] = provenance
         self._verdicts[lang] = verdict
         self._observation_policies[lang] = observation_policy
+        self._artifact_sha256[lang] = digest
 
     def reload(self, lang: str) -> None:
         """
@@ -370,9 +411,12 @@ class MfrBackend(Backend):
 
         Loaded tables are held in memory, so replacing a file on disk does not
         change a running backend. Call this after swapping in a rebuilt
-        dictionary.
+        dictionary. It also forgets the digest a checkpoint binding recorded
+        for *lang* (configuration_identity()): asking for the new file is
+        explicit, so a later binding names it instead.
         """
         self.unload(lang)
+        self._bound_sha256.pop(lang, None)
         self.load(lang)
 
     def loaded_languages(self) -> list[str]:
@@ -405,6 +449,7 @@ class MfrBackend(Backend):
         info: dict = {
             "kind": kind,
             "path": path,
+            "sha256": self._artifact_sha256.get(lang),
             "entries": len(self._tables.get(lang, {})),
             "provenance": provenance.to_dict() if provenance is not None else None,
             "verified": verdict.ok if verdict is not None else None,
@@ -464,6 +509,46 @@ class MfrBackend(Backend):
         self._provenances.pop(lang, None)
         self._verdicts.pop(lang, None)
         self._observation_policies.pop(lang, None)
+        self._artifact_sha256.pop(lang, None)
+
+    def configuration_identity(self, lang: str) -> dict:
+        """
+        What decides this backend's output for *lang*, for a checkpoint
+        binding made without a configuration file (the Python API).
+
+        The effective options, and the dictionary each language would use —
+        identified by the SHA-256 of its content, since a file can change
+        under the same path. For ``"auto"``, every profile language. The
+        digest is remembered: if the artifact a later :meth:`load` reads for
+        that language has other content, the load is refused, so the binding
+        names the dictionary actually used. A language without an artifact
+        is recorded as missing: its load fails as it would without a binding,
+        and is refused if an artifact has appeared since.
+        """
+        from mlnorm.profiles import SUPPORTED_LANGUAGES
+
+        dictionaries: dict = {}
+        for code in (SUPPORTED_LANGUAGES if lang == "auto" else [lang]):
+            try:
+                kind, path = (self._sources[code] if code in self._sources
+                              else self._resolve_artifact(code))
+                # An explicit path is returned whether or not the file exists.
+                digest = self._artifact_sha256.get(code) or _file_sha256(path)
+            except FileNotFoundError:
+                self._bound_sha256[code] = _NO_ARTIFACT
+                dictionaries[code] = {"missing": True}
+                continue
+            self._bound_sha256[code] = digest
+            dictionaries[code] = {"kind": kind, "sha256": digest}
+        return {
+            "options": {
+                "empty_target_policy": self._empty_target_policy,
+                "require_provenance": self._require_provenance,
+                "require_eval_independence": self._require_eval_independence,
+                "require_observation_policy": self._require_observation_policy,
+            },
+            "dictionaries": dictionaries,
+        }
 
     def predict(
         self,

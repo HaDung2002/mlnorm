@@ -608,7 +608,7 @@ def normalize_tokens_file(
             are restored without inference and copied into *checkpoint*, and
             processing continues at the first uncommitted input record.
         checkpoint_identity: Backend/normalizer settings that must match on
-            resume (default: :func:`mlnorm.checkpoint.backend_identity`).
+            resume (default: :func:`mlnorm.checkpoint.api_identity`).
 
     Returns:
         Number of records written.
@@ -661,7 +661,7 @@ def normalize_tokens_file(
         raise ValueError("resume_checkpoint requires checkpoint (a new path)")
     if checkpoint is not None:
         from mlnorm.checkpoint import (
-            CheckpointError, backend_identity, file_sha256, read_checkpoint,
+            CheckpointError, api_identity, file_sha256, read_checkpoint,
         )
         binding = {
             "input_sha256": file_sha256(input_path),
@@ -674,7 +674,7 @@ def normalize_tokens_file(
                 "batch_tokens": batch_tokens,
             },
             "identity": (checkpoint_identity if checkpoint_identity is not None
-                         else backend_identity(nz, lang=effective_lang)),
+                         else api_identity(nz, lang=effective_lang)),
         }
         if resume_checkpoint is not None:
             # Verified before anything is written or inferred.

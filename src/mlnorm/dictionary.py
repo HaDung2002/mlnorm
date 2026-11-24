@@ -412,8 +412,30 @@ class NormDict:
             ContaminatedArtifactError: If *require_provenance* is set and the
                 artifact cannot be shown to follow the gold/split policy.
         """
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
+        with open(path, "rb") as f:
+            raw = f.read()
+        return cls.from_bytes(
+            raw, path, verify=verify, require_provenance=require_provenance,
+            require_eval_independence=require_eval_independence,
+        )
+
+    @classmethod
+    def from_bytes(
+        cls,
+        raw: bytes,
+        path: str,
+        *,
+        verify: bool = True,
+        require_provenance: bool = False,
+        require_eval_independence: bool = False,
+    ) -> "NormDict":
+        """Load a dictionary from the bytes of a ``.normdict.json`` file.
+
+        For a caller that read the file itself, so that what it records about
+        the file (a checksum) and what is loaded come from the same read.
+        *path* names the file in messages. Otherwise as :meth:`load`.
+        """
+        data = json.loads(raw.decode("utf-8"))
 
         meta = data.get("_meta", {})
         version = meta.get("version")

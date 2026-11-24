@@ -926,3 +926,379 @@ def test_backend_identity_filters_a_tuple_stage():
     nz = Normalizer(lang="en", backend="cascade", backend_config={"stages": [("llm", stage)]})
     keyed = {"stages": [("llm", {**stage, "api_key": _KEYS[0]})]}
     assert backend_identity(nz, {"content": keyed})["config"] == {"stages": [["llm", stage]]}
+
+
+# ---------------------------------------------------------------------------
+# Python API resume: the run's configuration is recorded and compared
+# ---------------------------------------------------------------------------
+# A run started from the API has no configuration file to record. For MFR,
+# UFAL and cascade its binding held ``config: null`` and resumed whatever the
+# backend now was. It now records the Normalizer options, each dictionary by
+# the SHA-256 of its content, and a cascade's stages in order with their
+# thresholds and own settings.
+
+class _Interrupted(RuntimeError):
+    pass
+
+
+def _normdict(path, mapping):
+    from mlnorm.dictionary import DictEntry, NormDict
+    nd = NormDict("en")
+    for raw, norm in mapping.items():
+        nd.entries[raw] = DictEntry(norm, 9, 10, tier=2)
+    nd.save(str(path))
+    return path
+
+
+def _sha256(path):
+    import hashlib
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+@pytest.fixture
+def dicts(tmp_path):
+    out = {}
+    for name, mapping in (("a", LEX), ("b", {"u": "U", "w5": "W5"})):
+        (tmp_path / name).mkdir()
+        out[name] = _normdict(tmp_path / name / "en.normdict.json", mapping)
+    return out
+
+
+@pytest.fixture
+def mfr_calls(monkeypatch):
+    """MFR as it is, but it records the sentences it sees and fails on those in *fail*."""
+    from types import SimpleNamespace
+    from mlnorm.backends.mfr import MfrBackend
+
+    real = MfrBackend.predict
+    state = SimpleNamespace(fail=set(), seen=[])
+
+    def predict(self, sentences, lang, options, context=None):
+        for s in sentences:
+            if s[2].text in state.fail:
+                raise _Interrupted(s[2].text)
+        state.seen.extend(s[2].text for s in sentences)
+        return real(self, sentences, lang, options, context)
+
+    monkeypatch.setattr(MfrBackend, "predict", predict)
+    return state
+
+
+def mfr_nz(path, **cfg):
+    return Normalizer(lang="en", backend="mfr",
+                      backend_config={"normdict_dir": str(Path(path).parent), **cfg})
+
+
+def cascade_nz(dicts, *, threshold=0.5, order=("a", "b"), first=None, **nz_options):
+    return Normalizer(lang="en", backend="cascade", **nz_options, backend_config={"stages": [
+        ("mfr", {"normdict_dir": str(dicts[order[0]].parent), "min_confidence": threshold,
+                 **(first or {})}),
+        {"name": "mfr", "normdict_dir": str(dicts[order[1]].parent)}]})
+
+
+def _header(files, name):
+    return json.loads((files["tmp"] / name).read_text(encoding="utf-8").splitlines()[0])
+
+
+def _interrupted(files, mfr_calls, nz, name="c1.jsonl"):
+    mfr_calls.fail = {"w5"}
+    with pytest.raises(_Interrupted):
+        run(files, None, name, nz=nz)
+    assert not files["out"].exists()
+    mfr_calls.fail, mfr_calls.seen = set(), []
+
+
+def test_api_mfr_binding_records_the_dictionary_by_its_content(files, dicts):
+    run(files, None, "c1.jsonl", nz=mfr_nz(dicts["a"], empty_target_policy="copy"))
+    config = _header(files, "c1.jsonl")["binding"]["identity"]["config"]
+    assert config["backend"]["dictionaries"] == {
+        "en": {"kind": "normdict", "sha256": _sha256(dicts["a"])}}
+    assert config["backend"]["options"]["empty_target_policy"] == "copy"
+    assert config["normalizer"]["bias"] is None and config["normalizer"]["merge_repair"] is False
+
+
+@pytest.mark.parametrize("change, refused", [
+    ("nothing", None),
+    ("same-bytes-rewritten", None),
+    ("content-at-the-same-path", "identity.config.backend.dictionaries.en.sha256"),
+    ("option", "identity.config.backend.options.empty_target_policy"),
+    ("normalizer-option", "identity.config.normalizer.merge_repair"),
+], ids=["nothing", "same-bytes-rewritten", "content-at-the-same-path", "option",
+        "normalizer-option"])
+def test_api_mfr_resume_follows_the_dictionary_content(files, dicts, mfr_calls, change, refused):
+    _interrupted(files, mfr_calls, mfr_nz(dicts["a"]))
+    nz = mfr_nz(dicts["a"])
+    if change == "same-bytes-rewritten":
+        dicts["a"].write_bytes(dicts["a"].read_bytes())
+    elif change == "content-at-the-same-path":
+        _normdict(dicts["a"], {"u": "U"})
+    elif change == "option":
+        nz = mfr_nz(dicts["a"], empty_target_policy="copy")
+    elif change == "normalizer-option":
+        nz = Normalizer(lang="en", backend="mfr", merge_repair=True,
+                        backend_config={"normdict_dir": str(dicts["a"].parent)})
+    if refused is None:
+        run(files, None, "c2.jsonl", "c1.jsonl", nz=nz)
+        assert mfr_calls.seen == ["w4", "w5", "w6"]          # the first two batches restored
+        restored = files["out"].read_text(encoding="utf-8")
+        files["out"].unlink()
+        run(files, None, nz=mfr_nz(dicts["a"]))
+        assert restored == files["out"].read_text(encoding="utf-8")
+    else:
+        with pytest.raises(CheckpointError, match="incompatible") as exc:
+            run(files, None, "c2.jsonl", "c1.jsonl", nz=nz)
+        assert refused in str(exc.value)
+        assert mfr_calls.seen == [] and not (files["tmp"] / "c2.jsonl").exists()
+        assert not files["out"].exists()
+
+
+def test_a_dictionary_replaced_after_the_binding_is_not_loaded(dicts):
+    from mlnorm.backends.mfr import ArtifactChangedError, MfrBackend
+    backend = MfrBackend(normdict_dir=str(dicts["a"].parent))
+    recorded = backend.configuration_identity("en")["dictionaries"]["en"]["sha256"]
+    _normdict(dicts["a"], {"u": "U"})
+    with pytest.raises(ArtifactChangedError, match="changed after this run recorded it"):
+        backend.load("en")
+    assert backend.loaded_languages() == []
+    # Adopting the new file is explicit; a binding made afterwards names it.
+    backend.reload("en")
+    assert backend.describe_source("en")["sha256"] == _sha256(dicts["a"]) != recorded
+    assert backend.configuration_identity("en")["dictionaries"]["en"]["sha256"] == _sha256(dicts["a"])
+
+
+def test_the_binding_names_the_loaded_dictionary_not_the_file_now_on_disk(dicts):
+    from mlnorm.backends.mfr import MfrBackend
+    backend = MfrBackend(normdict_dir=str(dicts["a"].parent))
+    backend.load("en")
+    loaded = _sha256(dicts["a"])
+    _normdict(dicts["a"], {"u": "U"})
+    assert backend.configuration_identity("en")["dictionaries"]["en"]["sha256"] == loaded
+
+
+@pytest.mark.parametrize("kind", ["normdict", "table"])
+def test_the_recorded_digest_is_that_of_the_content_loaded(tmp_path, monkeypatch, kind):
+    """
+    The file is swapped for other content and back while it is being loaded
+    (each open sees the next version: A, then B, then A again). Whichever
+    content was loaded, the digest recorded is the digest of that content.
+    """
+    import builtins, io, os
+    from mlnorm.backends.mfr import MfrBackend
+    from mlnorm.backends.mfr_table import save_mfr_table
+
+    path = tmp_path / ("en.normdict.json" if kind == "normdict" else "mfr_en.json")
+
+    def content(mapping):
+        if kind == "normdict":
+            _normdict(path, mapping)
+        else:
+            save_mfr_table({k: (v, 9, 10) for k, v in mapping.items()}, str(path))
+        return path.read_bytes()
+
+    a, b = content({"u": "you"}), content({"u": "U"})
+    path.write_bytes(a)
+    served = [a, b, a]
+    real_open = builtins.open
+
+    def swapping_open(file, mode="r", *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and os.fspath(file) == str(path) and "r" in mode:
+            data = served.pop(0) if len(served) > 1 else served[0]
+            return (io.BytesIO(data) if "b" in mode
+                    else io.StringIO(data.decode(kwargs.get("encoding") or "utf-8")))
+        return real_open(file, mode, *args, **kwargs)
+
+    backend = MfrBackend(table_dir=str(tmp_path))
+    monkeypatch.setattr(builtins, "open", swapping_open)
+    backend.load("en")
+    monkeypatch.undo()
+    digest = backend.describe_source("en")["sha256"]
+    by_digest = {_sha256_bytes(a): "you", _sha256_bytes(b): "U"}
+    assert by_digest[digest] == backend._tables["en"]["u"][0]
+
+
+def _sha256_bytes(data):
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def test_the_manifest_checksum_is_that_of_the_loaded_dictionary(dicts):
+    """The file is replaced after it was loaded: the manifest keeps one checksum, of what ran."""
+    from mlnorm.cli.commands.normalize_tokens import _collect_artifact_info
+    nz = mfr_nz(dicts["a"])
+    nz._ensure_backend().load("en")
+    loaded = _sha256(dicts["a"])
+    _normdict(dicts["a"], {"u": "U"})
+    artifact = _collect_artifact_info(nz, "en")["artifact"]
+    assert artifact["sha256"] == loaded
+    assert artifact["checksum"] == f"sha256:{loaded}"
+
+
+def test_a_dictionary_that_appears_after_the_binding_is_not_loaded(tmp_path):
+    from mlnorm.backends.mfr import ArtifactChangedError, MfrBackend
+    later = tmp_path / "later.normdict.json"
+    backend = MfrBackend(normdict_paths={"en": str(later)})
+    assert backend.configuration_identity("en")["dictionaries"] == {"en": {"missing": True}}
+    _normdict(later, LEX)
+    with pytest.raises(ArtifactChangedError, match="no artifact then"):
+        backend.load("en")
+
+
+def test_api_cascade_binding_records_stages_in_order_with_thresholds(files, dicts):
+    run(files, None, "c1.jsonl", nz=cascade_nz(dicts, threshold=0.7))
+    config = _header(files, "c1.jsonl")["binding"]["identity"]["config"]
+    stages = config["stages"]
+    assert [(s["order"], s["backend"], s["min_confidence"]) for s in stages] == [
+        (0, "mfr", 0.7), (1, "mfr", None)]
+    assert [s["config"]["dictionaries"]["en"]["sha256"] for s in stages] == [
+        _sha256(dicts["a"]), _sha256(dicts["b"])]
+    assert config["backend"] == {"validate_stages": True}
+
+
+@pytest.mark.parametrize("change, refused", [
+    ("nothing", None),
+    ("threshold", "identity.config.stages.0.min_confidence"),
+    ("order", "identity.config.stages.0.config.dictionaries.en.sha256"),
+    ("stage-dictionary-content", "identity.config.stages.1.config.dictionaries.en.sha256"),
+    ("stage-option", "identity.config.stages.0.config.options.empty_target_policy"),
+    ("stage-added", "identity.config.stages differ"),
+], ids=["nothing", "threshold", "order", "stage-dictionary-content", "stage-option",
+        "stage-added"])
+def test_api_cascade_resume_follows_each_stage(files, dicts, mfr_calls, change, refused):
+    _interrupted(files, mfr_calls, cascade_nz(dicts))
+    nz = {
+        "threshold": lambda: cascade_nz(dicts, threshold=0.95),
+        "order": lambda: cascade_nz(dicts, order=("b", "a")),
+        "stage-option": lambda: cascade_nz(dicts, first={"empty_target_policy": "copy"}),
+        "stage-added": lambda: Normalizer(lang="en", backend="cascade", backend_config={
+            "stages": cascade_nz(dicts)._backend_config["stages"]
+            + [("mfr", {"normdict_dir": str(dicts["b"].parent)})]}),
+    }.get(change, lambda: cascade_nz(dicts))()
+    if change == "stage-dictionary-content":
+        _normdict(dicts["b"], {"u": "you!"})
+    if refused is None:
+        run(files, None, "c2.jsonl", "c1.jsonl", nz=nz)
+        assert {"w0", "w1", "w2", "w3"}.isdisjoint(mfr_calls.seen)
+        assert "w4" in mfr_calls.seen
+        return
+    with pytest.raises(CheckpointError, match="incompatible") as exc:
+        run(files, None, "c2.jsonl", "c1.jsonl", nz=nz)
+    assert refused in str(exc.value)
+    assert mfr_calls.seen == [] and not (files["tmp"] / "c2.jsonl").exists()
+
+
+def test_api_cascade_llm_stage_records_its_resolved_config_without_the_key():
+    from mlnorm.checkpoint import api_identity
+    stage = {"provider": "local", "model": "Qwen2.5-72B-Instruct", "endpoint": _ENDPOINT,
+             "context_window_tokens": 32768, "max_output_tokens": 8192, "cache": "none",
+             "api_key": _KEYS[0]}
+    nz = Normalizer(lang="en", backend="cascade", backend_config={"stages": [("llm", stage)]})
+    identity = api_identity(nz, lang="en")
+    assert _KEYS[0] not in json.dumps(identity)
+    (recorded,) = identity["config"]["stages"]
+    assert recorded["backend"] == "llm" and recorded["min_confidence"] is None
+    assert recorded["config"]["model"] == "Qwen2.5-72B-Instruct"
+    assert recorded["config"]["endpoint"] == _ENDPOINT
+    assert "on_reject" in recorded["config"]                 # defaults, as they take effect
+    assert "prompt" in recorded["versions"]
+
+
+@pytest.mark.parametrize("bumped", [False, True], ids=["same-prompt", "new-prompt-version"])
+def test_an_llm_stage_prompt_version_is_compared_on_api_resume(files, monkeypatch, bumped):
+    """No transition applies to a cascade stage: a new prompt version refuses the resume."""
+    stage = {"provider": "local", "model": "Qwen2.5-72B-Instruct", "endpoint": _ENDPOINT,
+             "context_window_tokens": 32768, "max_output_tokens": 8192, "cache": "none",
+             "on_reject": "copy", "batch_sentences": 1}
+
+    def nz(fake):
+        cascade = Normalizer(lang="en", backend="cascade",
+                             backend_config={"stages": [("llm", dict(stage))]})
+        cascade._ensure_backend().binding_stages()[0][3]._provider = fake
+        return cascade
+
+    with pytest.raises(Exception):
+        run(files, None, "c1.jsonl", nz=nz(Fake(fail={SIDS[5]})))
+    if bumped:
+        import mlnorm.backends.llm.prompts as prompts
+        monkeypatch.setattr(prompts, "TOKEN_PROMPT_VERSION", prompts.TOKEN_PROMPT_VERSION + "-next")
+    fake = Fake()
+    if not bumped:
+        run(files, None, "c2.jsonl", "c1.jsonl", nz=nz(fake))
+        assert fake.sids == SIDS[4:]
+        return
+    with pytest.raises(CheckpointError, match="identity.config.stages.0.versions.prompt"):
+        run(files, None, "c2.jsonl", "c1.jsonl", nz=nz(fake))
+    assert fake.sids == [] and not (files["tmp"] / "c2.jsonl").exists()
+
+
+def test_a_cascade_config_changed_after_the_build_is_not_recorded(dicts):
+    """The cascade keeps the threshold and validate_stages it was built with; so does the binding."""
+    from mlnorm.checkpoint import api_identity
+    cfg = {"stages": [("mfr", {"normdict_dir": str(dicts["a"].parent), "min_confidence": 0.5}),
+                      ("mfr", {"normdict_dir": str(dicts["b"].parent)})],
+           "validate_stages": True}
+    nz = Normalizer(lang="en", backend="cascade", backend_config=cfg)
+    nz._ensure_backend()
+    cfg["stages"][0][1]["min_confidence"] = 0.99
+    cfg["validate_stages"] = False
+    built = nz._ensure_backend()
+    assert built.binding_stages()[0][2] == 0.5 and built._validate_stages is True
+    config = api_identity(nz, lang="en")["config"]
+    assert config["stages"][0]["min_confidence"] == 0.5
+    assert config["backend"] == {"validate_stages": True}
+
+
+def test_a_backend_without_its_own_record_is_recorded_as_built(files, monkeypatch):
+    """No configuration_identity(): the arguments it was built with, not the dict as changed since."""
+    from mlnorm.backend import _REGISTRY
+    monkeypatch.setitem(_REGISTRY, "stub", StubBackend)
+    cfg = {"special": {"w0": "W0"}}
+    nz = Normalizer(lang="en", backend="stub", backend_config=cfg)
+    assert nz._ensure_backend().special == {"w0": "W0"}
+    cfg["special"] = {"w0": "changed"}
+    run(files, None, "c1.jsonl", nz=nz)
+    config = _header(files, "c1.jsonl")["binding"]["identity"]["config"]
+    assert config["backend"] == {"special": {"w0": "W0"}}
+
+
+def test_the_llm_api_identity_is_unchanged():
+    """Its LlmConfig is already the resolved configuration: existing checkpoints resume."""
+    from mlnorm.checkpoint import api_identity, backend_identity
+    nz = nz_with(Fake())
+    assert api_identity(nz, lang="en") == backend_identity(nz, lang="en")
+
+
+def _pre_a_identity(monkeypatch):
+    """The API binding as mlnorm wrote it before it recorded the configuration."""
+    import mlnorm.checkpoint as ck
+    current = ck.api_identity
+    monkeypatch.setattr(ck, "api_identity",
+                        lambda nz, *, lang=None: ck.backend_identity(nz, lang=lang))
+    return lambda: monkeypatch.setattr(ck, "api_identity", current)
+
+
+@pytest.mark.parametrize("backend", ["mfr", "cascade"])
+def test_an_api_checkpoint_without_its_configuration_is_refused_with_the_reason(
+        files, dicts, mfr_calls, monkeypatch, backend):
+    make = (lambda: mfr_nz(dicts["a"])) if backend == "mfr" else (lambda: cascade_nz(dicts))
+    restore = _pre_a_identity(monkeypatch)
+    _interrupted(files, mfr_calls, make())
+    assert _header(files, "c1.jsonl")["binding"]["identity"]["config"] is None
+    restore()
+    with pytest.raises(CheckpointError, match="recorded no configuration") as exc:
+        run(files, None, "c2.jsonl", "c1.jsonl", nz=make())
+    message = str(exc.value)
+    assert f"for the '{backend}' backend ('config' is null)" in message
+    assert "Start a fresh run with a new checkpoint and output path" in message
+    assert mfr_calls.seen == []
+    assert not (files["tmp"] / "c2.jsonl").exists() and not files["out"].exists()
+
+
+def test_a_command_line_checkpoint_is_not_taken_for_an_old_api_one():
+    from mlnorm.checkpoint import _predates_api_configuration
+    api_now = {"identity": {"backend": "mfr", "config": {"normalizer": {}, "backend": {}}}}
+    cli = {"identity": {"backend": {"backend": "mfr", "config": None}, "normalizer": {}}}
+    old_api = {"identity": {"backend": "mfr", "config": None}}
+    assert _predates_api_configuration(old_api, api_now) == "mfr"
+    assert _predates_api_configuration(cli, api_now) is None
+    assert _predates_api_configuration(old_api, cli) is None
+    assert _predates_api_configuration(api_now, api_now) is None

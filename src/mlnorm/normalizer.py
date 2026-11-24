@@ -19,6 +19,7 @@ same mould:
 
 from __future__ import annotations
 
+import json
 import logging
 import unicodedata
 from dataclasses import replace
@@ -442,6 +443,7 @@ class Normalizer:
         self._backend_name = backend
         self._backend_config = backend_config or {}
         self._backend: Optional[Backend] = None
+        self._built_backend_kwargs: Optional[dict] = None
 
         # Legacy UFAL params — forwarded to backend_config when backend="ufal"
         self._device = device
@@ -449,22 +451,35 @@ class Normalizer:
         self._model_map = model_map
         self._cache_dir = cache_dir
 
+    def _backend_kwargs(self) -> dict:
+        """The keyword arguments the backend is (or will be) constructed with."""
+        cfg = dict(self._backend_config)
+
+        # Forward legacy UFAL constructor params into backend config
+        if self._backend_name == "ufal":
+            cfg.setdefault("device", self._device)
+            cfg.setdefault("batch_size", self._batch_size)
+            cfg.setdefault("model_map", self._model_map)
+            cfg.setdefault("cache_dir", self._cache_dir)
+            cfg.setdefault("enhance", self.enhance)
+        elif self._backend_name == "llm":
+            cfg.setdefault("batch_sentences", self._batch_size)
+        return cfg
+
     def _ensure_backend(self) -> Backend:
         """Lazily initialize the backend."""
         if self._backend is None:
-            cfg = dict(self._backend_config)
-
-            # Forward legacy UFAL constructor params into backend config
-            if self._backend_name == "ufal":
-                cfg.setdefault("device", self._device)
-                cfg.setdefault("batch_size", self._batch_size)
-                cfg.setdefault("model_map", self._model_map)
-                cfg.setdefault("cache_dir", self._cache_dir)
-                cfg.setdefault("enhance", self.enhance)
-            elif self._backend_name == "llm":
-                cfg.setdefault("batch_sentences", self._batch_size)
-
-            self._backend = make_backend(self._backend_name, **cfg)
+            kwargs = self._backend_kwargs()
+            self._backend = make_backend(self._backend_name, **kwargs)
+            # A copy of what the backend was built with, for a checkpoint
+            # binding (mlnorm.checkpoint.api_identity): the caller's
+            # backend_config may be changed afterwards, which the built
+            # backend never sees.
+            try:
+                self._built_backend_kwargs = json.loads(json.dumps(
+                    kwargs, ensure_ascii=False, sort_keys=True, default=str))
+            except (TypeError, ValueError):
+                self._built_backend_kwargs = None
 
         return self._backend
 

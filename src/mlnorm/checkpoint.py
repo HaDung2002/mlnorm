@@ -35,6 +35,7 @@ from __future__ import annotations
 import dataclasses
 import fcntl
 import hashlib
+import inspect
 import json
 import os
 import uuid
@@ -60,6 +61,11 @@ OPERATIONAL_KEYS = frozenset({
 #: reach the checkpoint header. Changing a key does not change what a response
 #: means, so a resume across a key change stays compatible.
 CREDENTIAL_KEYS = frozenset({"api_key"})
+
+#: Constructor arguments that do not change a backend's output, left out of
+#: what a Python API run records (the command line leaves the device and model
+#: cache out of its binding for the same reason).
+_API_OPERATIONAL_KEYS = OPERATIONAL_KEYS | {"device", "cache_dir"}
 
 
 def _without_credentials(value: Any) -> Any:
@@ -181,6 +187,28 @@ def _predates_effective_identity(stored: Any, current: Any) -> bool:
             and stored_id is not None and "effective" not in stored_id)
 
 
+def _predates_api_configuration(stored: Any, current: Any) -> Optional[str]:
+    """
+    The backend's name when *current* is a Python API binding that records the
+    run's configuration (:func:`api_identity`) and *stored*, written before
+    that was recorded, has ``config: null`` — its slots cannot be matched to a
+    dictionary, stage or option. Command-line bindings never match.
+    """
+    def plain(binding: Any) -> Optional[dict]:
+        identity = binding.get("identity") if isinstance(binding, dict) else None
+        if not isinstance(identity, dict) or isinstance(identity.get("backend"), dict):
+            return None                       # absent, or a command-line identity
+        return identity
+
+    stored_id, current_id = plain(stored), plain(current)
+    if (stored_id is not None and current_id is not None
+            and "config" in stored_id and stored_id["config"] is None
+            and isinstance(current_id.get("config"), dict)
+            and "normalizer" in current_id["config"]):
+        return str(stored_id.get("backend"))
+    return None
+
+
 def _apply_transitions(stored: Any, current: dict) -> tuple[dict, list[dict]]:
     """*current* with each allowed transition from *stored* undone, and the list applied."""
     stored_v, current_v = _versions(stored), _versions(current)
@@ -261,20 +289,133 @@ def backend_identity(nz, config_snapshot: Optional[dict] = None, *,
     if lang is not None and callable(effective):
         identity["effective"] = effective(lang)
     if identity["backend"] == "llm":
-        from mlnorm.backends.llm.parsing import (
-            TOKEN_SCHEMA_VERSION, TOKEN_TARGET_SCHEMA_VERSION,
-        )
-        from mlnorm.backends.llm.prompts import TOKEN_PROMPT_VERSION, TOKEN_PROTOCOL
-        from mlnorm.backends.llm.prompts import (
-            TOKEN_RECOVERY_SCHEDULE_VERSION, TOKEN_SRC_B64_RECOVERY_VERSION, TOKEN_SRC_RECOVERY_VERSION,
-        )
-        identity["versions"] = {
-            "prompt": TOKEN_PROMPT_VERSION, "protocol": TOKEN_PROTOCOL,
-            "schema": TOKEN_SCHEMA_VERSION, "recovery_schema": TOKEN_TARGET_SCHEMA_VERSION,
-            "src_recovery": TOKEN_SRC_RECOVERY_VERSION,
-            "src_b64_recovery": TOKEN_SRC_B64_RECOVERY_VERSION,
-            "recovery_schedule": TOKEN_RECOVERY_SCHEDULE_VERSION,
-        }
+        identity["versions"] = _llm_versions()
+    return _jsonable(identity)
+
+
+def _llm_versions() -> dict:
+    """The LLM prompt, protocol and schema versions: a new prompt changes answers."""
+    from mlnorm.backends.llm.parsing import (
+        TOKEN_SCHEMA_VERSION, TOKEN_TARGET_SCHEMA_VERSION,
+    )
+    from mlnorm.backends.llm.prompts import TOKEN_PROMPT_VERSION, TOKEN_PROTOCOL
+    from mlnorm.backends.llm.prompts import (
+        TOKEN_RECOVERY_SCHEDULE_VERSION, TOKEN_SRC_B64_RECOVERY_VERSION, TOKEN_SRC_RECOVERY_VERSION,
+    )
+    return {
+        "prompt": TOKEN_PROMPT_VERSION, "protocol": TOKEN_PROTOCOL,
+        "schema": TOKEN_SCHEMA_VERSION, "recovery_schema": TOKEN_TARGET_SCHEMA_VERSION,
+        "src_recovery": TOKEN_SRC_RECOVERY_VERSION,
+        "src_b64_recovery": TOKEN_SRC_B64_RECOVERY_VERSION,
+        "recovery_schedule": TOKEN_RECOVERY_SCHEDULE_VERSION,
+    }
+
+
+#: Normalizer options that change the tokens a run writes.
+_NORMALIZER_OPTIONS = ("bias", "casing", "merge_repair", "enhance",
+                       "abstain_below", "abstain_margin", "validate_backend_output")
+
+
+def _settings(value: Any) -> Any:
+    """Recorded settings: operational keys (top level) and credentials (any depth) left out."""
+    value = _jsonable(value)
+    if isinstance(value, dict):
+        value = {k: v for k, v in value.items() if k not in _API_OPERATIONAL_KEYS}
+    return _without_credentials(value)
+
+
+def _arguments(backend: Any, kwargs: Optional[dict]) -> dict:
+    """
+    *kwargs* as the backend's constructor takes them: with the defaults of the
+    arguments not given, which are as much a part of what runs.
+    """
+    kwargs = dict(kwargs or {})
+    try:
+        signature = inspect.signature(type(backend).__init__)
+        bound = signature.bind_partial(backend, **kwargs)
+    except (TypeError, ValueError):
+        return kwargs
+    bound.apply_defaults()
+    arguments: dict = {}
+    for name, value in list(bound.arguments.items())[1:]:          # not self
+        kind = signature.parameters[name].kind
+        if kind is inspect.Parameter.VAR_KEYWORD:
+            arguments.update(value)
+        elif kind is not inspect.Parameter.VAR_POSITIONAL:
+            arguments[name] = value
+    return arguments
+
+
+def _resolved_identity(backend: Any, kwargs: Optional[dict], lang: Optional[str]) -> dict:
+    """
+    What *backend*, built from *kwargs*, uses for *lang*, as it takes effect.
+
+    ``config`` is the resolved config object when there is one (LLM), else
+    the backend's own record of what it holds and will use when it has one
+    (MFR: its options and the SHA-256 of each dictionary; UFAL: its
+    settings), else the constructor arguments with defaults. A cascade adds its ``stages`` in the order they
+    run, each with its ``min_confidence`` and this same record. A backend
+    that can say which checkpoint it will use (UFAL) adds ``effective``; an
+    LLM adds its prompt and schema ``versions``.
+    """
+    name = getattr(backend, "name", type(backend).__name__)
+    out: dict = {"backend": name}
+    cfg = getattr(backend, "cfg", None)
+    stages = getattr(backend, "binding_stages", None)
+    recorded = getattr(backend, "configuration_identity", None)
+    if dataclasses.is_dataclass(cfg) and not isinstance(cfg, type):
+        out["config"] = _settings(dataclasses.asdict(cfg))
+    elif callable(stages):
+        arguments = _arguments(backend, kwargs)
+        arguments.pop("stages", None)
+        out["config"] = _settings(arguments)
+        out["stages"] = [
+            {"order": i, "min_confidence": threshold,
+             **_resolved_identity(stage, stage_kwargs, lang)}
+            for i, (_, stage_kwargs, threshold, stage) in enumerate(stages())
+        ]
+    elif callable(recorded) and lang is not None:
+        out["config"] = _settings(recorded(lang))
+    else:
+        out["config"] = _settings(_arguments(backend, kwargs))
+    effective = getattr(backend, "binding_identity", None)
+    if lang is not None and callable(effective):
+        out["effective"] = effective(lang)
+    if name == "llm":
+        out["versions"] = _llm_versions()
+    return out
+
+
+def api_identity(nz, *, lang: Optional[str] = None) -> dict:
+    """
+    The binding identity of a run started from the Python API, which has no
+    configuration file to record.
+
+    :func:`backend_identity`, and — for a backend without a resolved config
+    object (MFR, UFAL, cascade) — what the run configured, under ``config``:
+    the Normalizer options that change its tokens, the backend's settings as
+    they take effect (for MFR, the SHA-256 of the dictionary each language
+    uses; for a cascade, every stage in order with its threshold and own
+    settings; see :func:`_resolved_identity`). The LLM backend's identity
+    already holds its resolved ``LlmConfig`` and is returned unchanged, so
+    its existing checkpoints stay resumable.
+    """
+    identity = backend_identity(nz, lang=lang)
+    if identity.get("config") is not None:
+        return identity
+    backend = nz._ensure_backend()
+    # What the backend was built with: the caller's backend_config may have
+    # changed since, which the built backend never sees. A backend that
+    # reports its own settings (MFR, UFAL) is read directly instead.
+    kwargs = getattr(nz, "_built_backend_kwargs", None)
+    if kwargs is None and callable(getattr(nz, "_backend_kwargs", None)):
+        kwargs = nz._backend_kwargs()           # a backend injected, not built here
+    resolved = _resolved_identity(backend, kwargs, lang)
+    config = {"normalizer": {name: getattr(nz, name, None) for name in _NORMALIZER_OPTIONS},
+              "backend": resolved["config"]}
+    if "stages" in resolved:
+        config["stages"] = resolved["stages"]
+    identity["config"] = config
     return _jsonable(identity)
 
 
@@ -288,6 +429,14 @@ def _differences(stored: Any, current: Any, prefix: str = "", partial: bool = Fa
                 out.append(name)
             else:
                 out.extend(_differences(stored[key], current[key], name, partial))
+        return out
+    if (isinstance(stored, list) and isinstance(current, list)
+            and len(stored) == len(current) and stored != current):
+        # Same length: name the item that differs (a cascade's stage 0
+        # threshold), not just the list.
+        out = []
+        for i, (old, new) in enumerate(zip(stored, current)):
+            out.extend(_differences(old, new, f"{prefix}.{i}" if prefix else str(i), partial))
         return out
     return [] if stored == current else [prefix or "(value)"]
 
@@ -380,6 +529,18 @@ def read_checkpoint(path: str, binding: dict, *, partial: bool = False) -> Commi
             f"mlnorm), so this run cannot confirm that resuming it would be "
             f"consistent. Start a fresh run with a new checkpoint and output "
             f"path; this checkpoint and its output are left as they are.")
+    unrecorded = changed and _predates_api_configuration(header.get("binding"), current)
+    if unrecorded:
+        raise CheckpointError(
+            f"checkpoint {path} was written through the Python API by an "
+            f"earlier mlnorm, which recorded no configuration for the "
+            f"{unrecorded!r} backend ('config' is null): it does not say which "
+            f"settings produced its slots (the normalizer options and the "
+            f"backend's arguments; for MFR, the content of each dictionary; for "
+            f"a cascade, its stages in order with their thresholds), so this "
+            f"run cannot confirm that resuming it would be consistent. Start a "
+            f"fresh run with a new checkpoint and output path; this checkpoint "
+            f"and its output are left as they are.")
     if changed:
         raise CheckpointError(
             f"checkpoint {path} is incompatible with this run: "

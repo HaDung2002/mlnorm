@@ -258,8 +258,13 @@ def save_mfr_table(
 
 def _read(path: str) -> tuple[dict, Optional[dict]]:
     """Return ``(token_map, provenance)`` for either layout."""
-    with open(path, encoding="utf-8") as f:
-        data = json.load(f)
+    with open(path, "rb") as f:
+        return _parse(f.read())
+
+
+def _parse(raw: bytes) -> tuple[dict, Optional[dict]]:
+    """``(token_map, provenance)`` from the bytes of a table file, either layout."""
+    data = json.loads(raw.decode("utf-8"))
 
     if _is_wrapped(data):
         meta = data.get(_META_KEY)
@@ -292,6 +297,20 @@ def load_mfr_table(path: str) -> MfrTable:
     }
     logger.info("MFR table loaded from '%s' (%d entries)", path, len(table))
     return table
+
+
+def parse_mfr_table(raw: bytes, path: str) -> tuple[MfrTable, Optional[dict]]:
+    """
+    The table and its build provenance from the bytes of one read of a table
+    file, so that a checksum of those bytes describes exactly what was loaded.
+    *path* names the file in the log.
+    """
+    tokens, meta = _parse(raw)
+    table: MfrTable = {
+        raw_token: (entry[0], entry[1], entry[2]) for raw_token, entry in tokens.items()
+    }
+    logger.info("MFR table loaded from '%s' (%d entries)", path, len(table))
+    return table, meta
 
 
 def load_mfr_provenance(path: str) -> Optional[dict]:

@@ -305,6 +305,18 @@ class CascadeBackend(Backend):
             )
         return self._stages
 
+    def binding_stages(self) -> list[tuple[str, dict, Optional[float], Backend]]:
+        """
+        The stages in the order they run: ``(name, constructor config,
+        min_confidence, backend)``. For a checkpoint binding, which needs each
+        stage's configuration as it takes effect, not only as it was written.
+        """
+        backends = self._ensure_stages()
+        return [
+            (name, dict(cfg), min_conf, backend)
+            for (name, cfg, min_conf), (backend, _) in zip(self._stage_specs, backends)
+        ]
+
     def get_alignment_fidelity(self) -> str:
         """Return worst-case fidelity across all stages.
 

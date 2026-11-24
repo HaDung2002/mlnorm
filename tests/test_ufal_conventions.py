@@ -750,3 +750,134 @@ class TestCheckpointBinding:
         assert "Start a fresh run" in str(exc.value)
         assert out.read_bytes() == before
         assert not (tmp_path / "c2.jsonl").exists()
+
+    def test_an_api_checkpoint_without_its_configuration_is_refused_with_the_reason(
+            self, tmp_path, records, ufal_copy):
+        """Records the checkpoint and convention, but not the API run's arguments."""
+        from mlnorm.checkpoint import CheckpointError
+        from mlnorm.normalizer import Normalizer
+        from mlnorm.runners import normalize_tokens_file
+
+        out = tmp_path / "a.jsonl"
+        normalize_tokens_file(Normalizer("de", backend="ufal"), str(records), str(out),
+                              checkpoint=str(tmp_path / "c1.jsonl"))
+        lines = (tmp_path / "c1.jsonl").read_bytes().split(b"\n")
+        header = json.loads(lines[0])
+        assert header["binding"]["identity"]["config"]["backend"]["batch_size"] == 32
+        header["binding"]["identity"]["config"] = None
+        old = tmp_path / "old.jsonl"
+        old.write_bytes(b"\n".join([json.dumps(header).encode()] + lines[1:]))
+        calls = len(ufal_copy)
+        with pytest.raises(CheckpointError, match="recorded no configuration") as exc:
+            normalize_tokens_file(Normalizer("de", backend="ufal"), str(records), str(out),
+                                  checkpoint=str(tmp_path / "c2.jsonl"),
+                                  resume_checkpoint=str(old))
+        assert "'ufal' backend" in str(exc.value) and "Start a fresh run" in str(exc.value)
+        assert len(ufal_copy) == calls and not (tmp_path / "c2.jsonl").exists()
+
+    @pytest.mark.parametrize("resumed_with, resumes", [(256, True), (512, False)])
+    def test_the_binding_records_what_the_built_backend_uses(
+            self, tmp_path, records, ufal_copy, resumed_with, resumes):
+        """
+        The configuration dict is changed after the backend was built: the
+        backend keeps 256, so the checkpoint records 256, and only a backend
+        that uses 256 resumes it.
+        """
+        from mlnorm.checkpoint import CheckpointError
+        from mlnorm.normalizer import Normalizer
+        from mlnorm.runners import normalize_tokens_file
+
+        cfg = {"max_encoded_length": 256}
+        nz = Normalizer("de", backend="ufal", backend_config=cfg)
+        nz._ensure_backend()
+        cfg["max_encoded_length"] = 512
+        assert nz._ensure_backend()._max_encoded_length == 256
+        normalize_tokens_file(nz, str(records), str(tmp_path / "a.jsonl"),
+                              checkpoint=str(tmp_path / "c1.jsonl"))
+        header = json.loads((tmp_path / "c1.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        assert header["binding"]["identity"]["config"]["backend"]["max_encoded_length"] == 256
+        calls = len(ufal_copy)
+        fresh = Normalizer("de", backend="ufal", backend_config={"max_encoded_length": resumed_with})
+        resume = dict(checkpoint=str(tmp_path / "c2.jsonl"),
+                      resume_checkpoint=str(tmp_path / "c1.jsonl"))
+        if resumes:
+            normalize_tokens_file(fresh, str(records), str(tmp_path / "a.jsonl"), **resume)
+        else:
+            with pytest.raises(CheckpointError,
+                               match="incompatible.*identity.config.backend.max_encoded_length"):
+                normalize_tokens_file(fresh, str(records), str(tmp_path / "a.jsonl"), **resume)
+            assert not (tmp_path / "c2.jsonl").exists()
+        assert len(ufal_copy) == calls
+
+    @pytest.mark.parametrize("initial", [{}, {"fr": "unused/checkpoint"}], ids=["empty", "non-empty"])
+    def test_a_model_map_changed_after_the_build_changes_neither_the_run_nor_its_record(
+            self, initial):
+        """
+        The engine is built, then the caller maps 'de' to the English checkpoint
+        in its own dict. The backend, its registry and the binding all keep
+        the German one: the backend holds a copy taken when it was built.
+        """
+        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[ufal]'")
+        from mlnorm.checkpoint import api_identity
+        from mlnorm.normalizer import Normalizer
+
+        model_map = dict(initial)
+        nz = Normalizer("de", backend="ufal", backend_config={"model_map": model_map})
+        backend = nz._ensure_backend()
+        backend._ensure_engine()
+        model_map["de"] = EN
+        identity = api_identity(nz, lang="de")
+        assert identity["effective"]["model"] == DE
+        assert identity["config"]["backend"]["model_map"] == initial
+        assert backend._registry._resolve_model_path(DE, "de") == DE
+
+    def test_a_compatibility_map_changed_after_the_build_is_neither_used_nor_recorded(self):
+        """A nested declaration is copied too: changing it afterwards changes nothing."""
+        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[ufal]'")
+        from mlnorm.checkpoint import api_identity
+        from mlnorm.normalizer import Normalizer
+
+        declaration = {**SPACED, "revision": UFAL_MODEL_REVISIONS[DE]}
+        nz = Normalizer("de", backend="ufal", backend_config={
+            "compatibility_map": {DE: declaration}, "allow_convention_override": True})
+        backend = nz._ensure_backend()
+        backend._ensure_engine()
+        declaration["whitespace"] = "legacy"
+        identity = api_identity(nz, lang="de")
+        assert identity["effective"]["whitespace"] == "spaced"
+        assert identity["config"]["backend"]["compatibility_map"][DE]["whitespace"] == "spaced"
+        assert backend._registry.compatibility_map[DE]["whitespace"] == "spaced"
+
+    def test_every_constructor_setting_is_recorded_but_device_and_cache(self):
+        """A constructor argument added later must be recorded too, or this fails."""
+        import inspect
+        from mlnorm.backends.ufal.backend import UfalBackend
+
+        arguments = set(inspect.signature(UfalBackend.__init__).parameters)
+        assert set(UfalBackend().configuration_identity("de")) == (
+            arguments - {"self", "device", "cache_dir"})
+
+    @pytest.mark.parametrize("change, resumes", [
+        ({"device": "cpu", "cache_dir": "/elsewhere"}, True),
+        ({"backend_config": {"decoder_retry_max_length": 64}}, False),
+        ({"batch_size": 8}, False),
+    ], ids=["device-and-cache", "decoder-retry", "batch-size"])
+    def test_api_arguments_are_compared_on_resume(self, tmp_path, records, ufal_copy,
+                                                  change, resumes):
+        from mlnorm.checkpoint import CheckpointError
+        from mlnorm.normalizer import Normalizer
+        from mlnorm.runners import normalize_tokens_file
+
+        normalize_tokens_file(Normalizer("de", backend="ufal"), str(records),
+                              str(tmp_path / "a.jsonl"), checkpoint=str(tmp_path / "c1.jsonl"))
+        calls = len(ufal_copy)
+        resume = dict(checkpoint=str(tmp_path / "c2.jsonl"),
+                      resume_checkpoint=str(tmp_path / "c1.jsonl"))
+        nz = Normalizer("de", backend="ufal", **change)
+        if resumes:
+            normalize_tokens_file(nz, str(records), str(tmp_path / "a.jsonl"), **resume)
+        else:
+            with pytest.raises(CheckpointError, match="incompatible.*identity.config.backend"):
+                normalize_tokens_file(nz, str(records), str(tmp_path / "a.jsonl"), **resume)
+            assert not (tmp_path / "c2.jsonl").exists()
+        assert len(ufal_copy) == calls

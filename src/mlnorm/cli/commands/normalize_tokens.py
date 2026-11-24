@@ -268,7 +268,11 @@ def _collect_artifact_info(nz, lang: str) -> dict:
             # models recorded identically.
             entry = dict(src)
             path = src.get("path")
-            if path and os.path.isfile(path):
+            if src.get("sha256"):
+                # The content the backend loaded (MFR), not the file as it is
+                # now: it may have been replaced since.
+                entry["checksum"] = f"sha256:{src['sha256']}"
+            elif path and os.path.isfile(path):
                 h = hashlib.sha256()
                 with open(path, "rb") as f:
                     for chunk in iter(lambda: f.read(1 << 20), b""):

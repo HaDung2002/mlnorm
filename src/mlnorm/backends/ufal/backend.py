@@ -15,6 +15,7 @@ Phase 1 parity guarantee: byte-identical output vs the pre-refactor pipeline.
 
 from __future__ import annotations
 
+import copy
 import logging
 from typing import Optional
 
@@ -117,6 +118,12 @@ class UfalBackend(Backend):
             type(decoder_retry_max_length) is not int or decoder_retry_max_length < 2
         ):
             raise ValueError("decoder_retry_max_length must be an integer >= 2 or None")
+        # Private copies, nested levels included, taken once: the caller may
+        # change its dicts after the backend is built. What the backend
+        # resolves, what its registry loads and what a checkpoint binding
+        # records then all come from the same maps.
+        model_map = copy.deepcopy(model_map)
+        compatibility_map = copy.deepcopy(compatibility_map or {})
         # A malformed declaration is a configuration error: report it when the
         # backend is built, not when a checkpoint is first needed.
         validate_compatibility_map(compatibility_map)
@@ -142,7 +149,7 @@ class UfalBackend(Backend):
 
         # Lazily initialized
         self._registry = None
-        self._compatibility_map = compatibility_map or {}
+        self._compatibility_map = compatibility_map
         self._max_materialized_bytes = max_materialized_bytes
         self._max_context_bytes = max_context_bytes
         self._max_encoded_length = max_encoded_length
@@ -199,6 +206,35 @@ class UfalBackend(Backend):
             allow_convention_override=self._allow_convention_override,
         )
 
+    def configuration_identity(self, lang: str) -> dict:
+        """
+        The settings this backend was built with, as it holds them, for a
+        checkpoint binding made from the Python API.
+
+        Read from the backend, not from the configuration dict it was given:
+        a caller may change that dict after the backend was built, which the
+        backend never sees. Every constructor argument but the device and the
+        model cache (which do not change the output). Which checkpoint,
+        revision and convention *lang* uses is :meth:`binding_identity`.
+        """
+        return {
+            "allow_convention_override": self._allow_convention_override,
+            "batch_size": self._batch_size,
+            "compatibility_map": self._compatibility_map,
+            "context_policy": self._context_policy,
+            "decoder_retry_max_length": self._decoder_retry_max_length,
+            "dict_path": self._dict_path,
+            "dict_validation": self._dict_validation,
+            "enhance": self._enhance,
+            "freq_path": self._freq_path,
+            "lambda_freq": self._lambda_freq,
+            "max_context_bytes": self._max_context_bytes,
+            "max_encoded_length": self._max_encoded_length,
+            "max_materialized_bytes": self._max_materialized_bytes,
+            "model_map": self._model_map,
+            "oov_penalty": self._oov_penalty,
+        }
+
     def binding_identity(self, lang: str) -> dict:
         """
         What decides this backend's output for *lang*, for a checkpoint binding.
@@ -237,7 +273,7 @@ class UfalBackend(Backend):
 
             self._registry = ModelRegistry(
                 device=self._device,
-                model_map=self._model_map or {},
+                model_map=self._model_map,
                 cache_dir=self._cache_dir,
                 compatibility_map=self._compatibility_map,
                 allow_convention_override=self._allow_convention_override,
