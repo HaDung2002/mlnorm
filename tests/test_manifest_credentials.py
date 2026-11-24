@@ -272,6 +272,278 @@ def test_mlnorm_errors_keep_their_message(run, tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# T14 follow-up 1: normalize and normalize-dataset report a provider's error
+# the way normalize-tokens does — by type and HTTP status, never its text
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def cli(tmp_path, monkeypatch, capsys):
+    """Run one of the three commands on temporary data; the provider is *provider*."""
+    import mlnorm.backends.llm.backend as backend_module
+    from mlnorm.cli import main
+
+    (tmp_path / "in.txt").write_text("u r late\n", encoding="utf-8")
+    (tmp_path / "in.jsonl").write_text(
+        json.dumps({"sentence_idx": 0, "tokens": ["u", "r", "late"]}) + "\n", encoding="utf-8")
+    (tmp_path / "text").mkdir()
+    (tmp_path / "text" / "a.txt").write_text("u r late\n", encoding="utf-8")
+    (tmp_path / "conllu").mkdir()
+    (tmp_path / "conllu" / "a.conllu").write_text(
+        "# text = u r late\n1\tu\t_\t_\t_\t_\t_\t_\t_\t_\n2\tr\t_\t_\t_\t_\t_\t_\t_\t_\n"
+        "3\tlate\t_\t_\t_\t_\t_\t_\t_\t_\n\n", encoding="utf-8")
+
+    def _run(command: str, provider, config: str) -> dict:
+        monkeypatch.setattr(backend_module, "make_provider", lambda *a, **k: provider)
+        cfg = tmp_path / "llm.yaml"
+        cfg.write_text(config, encoding="utf-8")
+        common = ["--lang", "en", "--backend", "llm", "--backend-config", str(cfg)]
+        manifest = tmp_path / "m.json"
+        argv = {
+            "normalize": ["normalize", *common, "--input", str(tmp_path / "in.txt"),
+                          "--output", str(tmp_path / "out.txt")],
+            "normalize-dataset": ["normalize-dataset", *common,
+                                  "--input-dir", str(tmp_path / "text"),
+                                  "--output-dir", str(tmp_path / "out-text"),
+                                  "--file-format", "text"],
+            "normalize-dataset-token-level": ["normalize-dataset", *common,
+                                              "--input-dir", str(tmp_path / "conllu"),
+                                              "--output-dir", str(tmp_path / "out-conllu"),
+                                              "--file-format", "conllu", "--token-level"],
+            "normalize-tokens": ["normalize-tokens", *common,
+                                 "--input", str(tmp_path / "in.jsonl"),
+                                 "--output", str(tmp_path / "out.jsonl"),
+                                 "--manifest", str(manifest)],
+        }[command]
+        try:
+            main(argv)
+            code = 0
+        except SystemExit as exc:
+            code = exc.code
+        out = capsys.readouterr()
+        text = manifest.read_text(encoding="utf-8") if manifest.exists() else None
+        return {"code": code, "stderr": out.err, "stdout": out.out, "manifest_text": text,
+                "manifest": json.loads(text) if text else None}
+    return _run
+
+
+class _Rejecting(LlmProvider):
+    """A provider whose SDK answers 401 and quotes the rejected key."""
+
+    def complete(self, system, user, **kwargs):
+        raise AuthenticationError(f"Incorrect API key provided: {KEY}. You can find "
+                                  f"your API key at https://platform.example/account")
+
+
+class _SdkConnectionError(ConnectionError):
+    """A transient SDK error whose message quotes the key; retried, then wrapped by mlnorm."""
+
+
+class _Unreachable(LlmProvider):
+    def complete(self, system, user, **kwargs):
+        raise _SdkConnectionError(f"connection reset (Authorization: Bearer {KEY})")
+
+
+# Token-level commands always use the token protocol; the text commands are
+# run in both modes (string mode handles provider errors on its own path).
+_AUTH_CASES = [("normalize", "token"), ("normalize", "string"),
+               ("normalize-dataset", "token"), ("normalize-dataset", "string"),
+               ("normalize-dataset-token-level", "token"), ("normalize-tokens", "token")]
+
+
+@pytest.mark.parametrize("command, mode", _AUTH_CASES)
+def test_an_authentication_error_is_useful_and_keeps_the_key_out(cli, command, mode):
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    r = cli(command, _Rejecting(),
+            f"provider: openai\nmodel: gpt-x\nmode: {mode}\napi_key: {KEY}\n"
+            f"on_reject: copy\ncache: none\n{LIMITS}")
+    assert r["code"] != 0
+    err = r["stderr"]
+    assert f"{__name__}.AuthenticationError, HTTP 401" in err
+    assert "the provider rejected the credentials: check the API key" in err
+    assert "Traceback" not in err
+    assert KEY not in err and KEY not in r["stdout"]
+    if command == "normalize-tokens":
+        reason = r["manifest"]["reason"]
+        assert reason.startswith(f"{__name__}.AuthenticationError, HTTP 401")
+        assert "check the API key" in reason and reason in err
+        assert KEY not in r["manifest_text"]
+
+
+@pytest.mark.parametrize("command", ["normalize", "normalize-dataset",
+                                     "normalize-dataset-token-level", "normalize-tokens"])
+def test_an_sdk_error_wrapped_by_mlnorm_is_not_printed_through_its_cause(cli, command):
+    """
+    After the retries mlnorm raises its own error from the SDK's: its message
+    is shown, the SDK's (chained, and quoting the key) is not.
+    """
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    r = cli(command, _Unreachable(),
+            f"provider: openai\nmodel: gpt-x\nmax_retries: 1\ncache: none\n{LIMITS}")
+    assert r["code"] != 0
+    err = r["stderr"]
+    assert "ProviderUnavailableError: LLM call failed after 1 attempt(s)" in err
+    assert "last error _SdkConnectionError" in err
+    assert "Traceback" not in err and KEY not in err
+
+
+def test_only_errors_that_would_quote_foreign_text_are_intercepted():
+    """
+    normalize and normalize-dataset keep reporting every other error as
+    before: an error of mlnorm's own, with nothing foreign chained, still
+    propagates with its traceback.
+    """
+    from mlnorm.cli.errors import run_failure_message
+
+    own = _raise_in_mlnorm()
+    assert run_failure_message(own) is None
+
+    foreign = _raise_foreign()
+    assert run_failure_message(foreign).startswith(f"{__name__}.AuthenticationError, HTTP 401")
+
+    wrapped = _raise_in_mlnorm(cause=_raise_foreign())
+    assert run_failure_message(wrapped).startswith("ValueError: ")
+    assert KEY not in run_failure_message(wrapped)
+
+    context = _raise_in_mlnorm(context=_raise_foreign())
+    assert run_failure_message(context).startswith("ValueError: ")
+
+    suppressed = _raise_in_mlnorm(cause=_raise_foreign(), suppress=True)
+    assert run_failure_message(suppressed) is None       # 'raise ... from None' prints no chain
+
+
+# A provider SDK can raise the very types a missing resource raises. Reported
+# as a resource only when mlnorm raised it; otherwise filtered like any other
+# foreign error, so its text (here: the key) is not printed.
+def _resource_typed_errors():
+    from mlnorm.backends.ufal.conventions import UfalConventionError
+    from mlnorm.dict_provenance import ContaminatedArtifactError
+    return {
+        "file-not-found": lambda: FileNotFoundError(f"credentials file for {KEY} missing"),
+        "file-not-found-errno": lambda: FileNotFoundError(2, "No such file or directory",
+                                                          f"/home/u/.keys/{KEY}.json"),
+        "contaminated": lambda: ContaminatedArtifactError(f"artifact signed with {KEY}"),
+        "ufal-convention": lambda: UfalConventionError(f"declaration for {KEY}"),
+    }
+
+
+class _RaisingResourceTyped(LlmProvider):
+    def __init__(self, make):
+        self.make = make
+
+    def complete(self, system, user, **kwargs):
+        raise self.make()
+
+
+@pytest.mark.parametrize("kind", ["file-not-found", "file-not-found-errno", "contaminated",
+                                  "ufal-convention"])
+@pytest.mark.parametrize("command", ["normalize", "normalize-dataset",
+                                     "normalize-dataset-token-level", "normalize-tokens"])
+def test_a_provider_error_of_a_resource_type_is_filtered_too(cli, command, kind):
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    r = cli(command, _RaisingResourceTyped(_resource_typed_errors()[kind]),
+            f"provider: openai\nmodel: gpt-x\ncache: none\n{LIMITS}")
+    assert r["code"] != 0
+    err = r["stderr"]
+    assert "(raised outside mlnorm; its message is not shown" in err
+    assert "Traceback" not in err
+    assert KEY not in err and KEY not in r["stdout"]
+    if kind == "file-not-found-errno":
+        assert "FileNotFoundError: No such file or directory (raised outside mlnorm" in err
+    if command == "normalize-tokens":
+        assert "(raised outside mlnorm" in r["manifest"]["reason"]
+        assert KEY not in r["manifest_text"]
+
+
+@pytest.mark.parametrize("command", ["normalize", "normalize-dataset"])
+def test_a_missing_dictionary_is_still_reported_by_name(tmp_path, capsys, command):
+    """A real missing resource keeps its message: mlnorm found it missing."""
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    from mlnorm.cli import main
+    missing = tmp_path / "missing" / "en.normdict.json"
+    code, err = _run_resource_command(main, tmp_path, capsys, command, "mfr",
+                                      f"normdict_paths:\n  en: {missing}\n")
+    assert code == 1
+    assert f"error: [Errno 2] No such file or directory: '{missing}'" in err
+    assert "raised outside mlnorm" not in err and "Traceback" not in err
+
+
+@pytest.mark.parametrize("command", ["normalize", "normalize-dataset"])
+def test_a_missing_ufal_checkpoint_is_still_reported_by_name(tmp_path, capsys, command):
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[ufal]'")
+    from mlnorm.cli import main
+    missing = tmp_path / "missing-checkpoint"
+    code, err = _run_resource_command(main, tmp_path, capsys, command, "ufal",
+                                      f"model_map:\n  en: {missing}\n")
+    assert code == 1
+    assert f"UFAL checkpoint directory '{missing}' for 'en' (model_map) does not exist" in err
+    assert "raised outside mlnorm" not in err and "Traceback" not in err
+
+
+def _run_resource_command(main, tmp_path, capsys, command, backend, config):
+    (tmp_path / "in.txt").write_text("u r late\n", encoding="utf-8")
+    (tmp_path / "text").mkdir(exist_ok=True)
+    (tmp_path / "text" / "a.txt").write_text("u r late\n", encoding="utf-8")
+    cfg = tmp_path / f"{backend}.yaml"
+    cfg.write_text(config, encoding="utf-8")
+    argv = [command, "--lang", "en", "--backend", backend, "--backend-config", str(cfg)]
+    argv += (["--input", str(tmp_path / "in.txt"), "--output", str(tmp_path / "o.txt")]
+             if command == "normalize" else
+             ["--input-dir", str(tmp_path / "text"), "--output-dir", str(tmp_path / "o"),
+              "--file-format", "text"])
+    try:
+        main(argv)
+        code = 0
+    except SystemExit as exc:
+        code = exc.code
+    return code, capsys.readouterr().err
+
+
+def test_resource_error_answers_only_for_what_mlnorm_raised(tmp_path):
+    from mlnorm.backends.mfr import MfrBackend
+    from mlnorm.cli.normalizer_config import resource_error
+    missing = tmp_path / "en.normdict.json"
+    try:
+        MfrBackend(normdict_paths={"en": str(missing)}).load("en")
+    except FileNotFoundError as exc:
+        assert resource_error(exc) == f"[Errno 2] No such file or directory: '{missing}'"
+    else:
+        raise AssertionError("expected FileNotFoundError")
+    for make in _resource_typed_errors().values():
+        try:
+            raise make()
+        except Exception as exc:                          # raised here: outside mlnorm
+            assert resource_error(exc) is None
+
+
+def _raise_foreign():
+    try:
+        raise AuthenticationError(f"Incorrect API key provided: {KEY}")
+    except AuthenticationError as exc:
+        return exc
+
+
+def _raise_in_mlnorm(*, cause=None, context=None, suppress=False):
+    """A ValueError raised by mlnorm's code, optionally with *cause* or *context* chained."""
+    from mlnorm.backends.llm.config import LlmConfig
+    try:
+        try:
+            if context is not None:
+                raise context
+            LlmConfig(provider="local", model="m")        # mlnorm raises ValueError
+        except AuthenticationError:
+            LlmConfig(provider="local", model="m")        # ... while handling *context*
+    except ValueError as exc:
+        if cause is not None:
+            exc.__cause__ = cause
+        if suppress:
+            exc.__cause__ = None
+            exc.__suppress_context__ = True
+        return exc
+    raise AssertionError("expected ValueError")
+
+
+# ---------------------------------------------------------------------------
 # The snapshot itself: nested settings and files that cannot be shown clean
 # ---------------------------------------------------------------------------
 

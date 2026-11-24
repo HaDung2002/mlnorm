@@ -507,12 +507,21 @@ def resource_error(exc: BaseException):
     The message to print for a resource a backend could not load when it
     first needed it — a dictionary or checkpoint that is missing, or a
     dictionary its policy refuses, or a UFAL checkpoint without a usable
-    declared convention — or None for any other exception, which the command
-    lets propagate. Loading stays lazy: a resource is only needed (and only
-    reported) once the backend is asked to use it.
+    declared convention — or None for any other exception, including one of
+    these types raised outside mlnorm, which the command reports through
+    :mod:`mlnorm.cli.errors` or lets propagate. Loading stays lazy: a resource
+    is only needed (and only reported) once the backend is asked to use it.
     """
     from mlnorm.backends.ufal.conventions import UfalConventionError
+    from mlnorm.cli.errors import raised_outside_mlnorm
     from mlnorm.dict_provenance import ContaminatedArtifactError
-    if isinstance(exc, (FileNotFoundError, ContaminatedArtifactError, UfalConventionError)):
-        return str(exc)
-    return None
+    if not isinstance(exc, (FileNotFoundError, ContaminatedArtifactError, UfalConventionError)):
+        return None
+    # Only one mlnorm raised: a missing dictionary or checkpoint is found, and
+    # worded, by mlnorm (an OS error while it opens a file included). The same
+    # type raised elsewhere — a provider SDK's FileNotFoundError, say — is not
+    # a resource mlnorm looked for, and its text may quote a credential: None,
+    # so the command reports it like any other foreign error.
+    if raised_outside_mlnorm(exc):
+        return None
+    return str(exc)

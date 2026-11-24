@@ -10,6 +10,7 @@ import sys
 from datetime import datetime, timezone
 from typing import Optional
 
+from mlnorm.cli.errors import failure_text, raised_outside_mlnorm
 from mlnorm.cli.normalizer_config import (
     FeatureSet,
     add_normalizer_arguments,
@@ -635,41 +636,9 @@ def _run_normalize_tokens(args: argparse.Namespace) -> None:
           + (f", {n_empty} file(s) had no records" if n_empty else ""))
 
 
-def _raised_outside_mlnorm(exc: BaseException) -> bool:
-    """Whether *exc* was raised by code outside mlnorm (an SDK, an HTTP client)."""
-    tb = exc.__traceback__
-    if tb is None:
-        return True
-    while tb.tb_next is not None:
-        tb = tb.tb_next
-    module = tb.tb_frame.f_globals.get("__name__") or ""
-    return not (module == "mlnorm" or module.startswith("mlnorm."))
-
-
-def _failure_text(exc: BaseException, *, with_type: bool = True) -> str:
-    """
-    A failed run's exception as stderr and the manifest's ``reason`` show it.
-
-    mlnorm builds its own messages, so an exception raised in mlnorm's code
-    keeps its message. One raised elsewhere — the provider SDK or its HTTP
-    client, re-raised unchanged by the backend — is named by type and HTTP
-    status only, as the LLM trace records it: its text is not ours and may
-    quote a credential (an authentication error can echo the key it
-    rejected). An OS error adds the system's description of its ``errno``,
-    looked up here: its ``strerror`` is whatever the raiser set.
-    """
-    if not _raised_outside_mlnorm(exc):
-        return f"{type(exc).__name__}: {exc}" if with_type else str(exc)
-    cls = type(exc)
-    name = (cls.__qualname__ if cls.__module__ == "builtins"
-            else f"{cls.__module__}.{cls.__qualname__}")
-    status = getattr(exc, "status_code", None)
-    if isinstance(status, int):
-        name += f", HTTP {status}"
-    if isinstance(exc, OSError) and type(exc.errno) is int:
-        name += f": {os.strerror(exc.errno)}"
-    return (f"{name} (raised outside mlnorm; its message is not shown, since "
-            f"it may quote a credential)")
+# Shared with normalize and normalize-dataset (mlnorm.cli.errors).
+_raised_outside_mlnorm = raised_outside_mlnorm
+_failure_text = failure_text
 
 
 def _safe_write_manifest(

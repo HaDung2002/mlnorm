@@ -7,6 +7,7 @@ import json
 import os
 import sys
 
+from mlnorm.cli.errors import run_failure_message
 from mlnorm.cli.normalizer_config import (
     FeatureSet,
     add_normalizer_arguments,
@@ -138,8 +139,13 @@ def _run_normalize(args: argparse.Namespace) -> None:
                 _write(result)
     except Exception as exc:                                  # noqa: BLE001
         # A dictionary or checkpoint the backend could not load when it first
-        # needed it: one line naming it and what to do, not a traceback.
+        # needed it: one line naming it and what to do, not a traceback. A
+        # provider SDK's error (an authentication error can quote the key it
+        # rejected): one line by type and HTTP status, as normalize-tokens
+        # reports it, never its text in a traceback.
         message = resource_error(exc)
+        if message is None:
+            message = run_failure_message(exc)
         if message is None:
             raise
         print(f"error: {message}", file=sys.stderr)
