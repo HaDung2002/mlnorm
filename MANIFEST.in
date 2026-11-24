@@ -1,0 +1,8 @@
+# The source distribution holds what rebuilding the wheel needs: the package
+# under src/, pyproject.toml, README.md and LICENSE (added by setuptools).
+# Tests, developer tools and documentation sources live in the repository only.
+prune tests
+prune scripts
+prune research
+prune docs
+global-exclude *.py[cod] *.env

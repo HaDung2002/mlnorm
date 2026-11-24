@@ -36,7 +36,7 @@ The MFR and LLM backends use the same profiles for tokenization but not these ch
 
 ## Installation
 
-From a checkout of this repository (Python ≥ 3.9):
+From a checkout of this repository (Python 3.10–3.12):
 
 ```bash
 python -m pip install .              # core: MFR and Cascade backends
@@ -123,7 +123,7 @@ Network access for resources follows `MLNORM_NETWORK_POLICY`: `auto` (default) d
 
 ## Rebuilding the released dictionaries (maintainers)
 
-Two scripts in a source checkout prepare the `normdict` resource. They are not installed with the package, and every location is chosen by the caller; relative paths are resolved from the directory the command runs in.
+Two scripts in a checkout of the repository prepare the `normdict` resource. They are neither installed with the package nor included in its source distribution, and every location is chosen by the caller; relative paths are resolved from the directory the command runs in.
 
 For the general-purpose resource, use the official corpus mapped to MLNorm language codes. The example below assumes that the test annotations and vocabulary inputs have been cleared for redistribution. Include them explicitly and record the sources and splits for each dictionary.
 
@@ -150,6 +150,8 @@ mlnorm dict-verify build/normdict --strict
 - `download_hunspell.sh` copies the upstream license and readme files it finds next to each pair, but does not review them: check each set's terms before redistributing it. The Japanese set has no declared license.
 
 ## Running Tests
+
+The tests live in the repository only: they are not part of the installed package or of its source distribution, so run them from a checkout.
 
 ```bash
 cd mlnorm
