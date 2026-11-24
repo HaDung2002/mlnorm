@@ -411,6 +411,38 @@ def test_schema_does_not_auto_repair_src_from_noncompliant_provider(server, tmp_
         assert conn.execute("SELECT COUNT(*) FROM completion_cache_v2").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize("structured_output", ["none", "json_schema"])
+def test_local_sends_schema_only_when_requested(server, structured_output):
+    nz = nz_for(provider="local", model="local-model", structured_output=structured_output)
+
+    result, _ = nz.normalize_tokens([["u", "late"]])
+
+    assert result == [["you", "late"]]
+    [sent] = server.bodies
+    assert sent["model"] == "local-model"
+    if structured_output == "json_schema":
+        assert sent["response_format"] == token_slot_response_format(2, allow_deletion=False)
+    else:
+        assert "response_format" not in sent
+
+
+def test_local_schema_still_validates_slot_addresses(server):
+    def duplicate_slot(_, request):
+        reply = json.loads(answer(request))
+        reply["items"][1] = dict(reply["items"][0])
+        jsonschema.validate(reply, schema(server.bodies[-1]))
+        return json.dumps(reply)
+
+    server.script = duplicate_slot
+    nz = nz_for(provider="local", model="local-model", recovery_retries=0)
+
+    with pytest.raises(TokenSlotProtocolError) as exc:
+        nz.normalize_tokens([["u", "late"]])
+
+    assert set(exc.value.target_binding_faults) == {"duplicate", "missing"}
+    assert len(server.bodies) == 1
+
+
 def test_cache_is_separate_for_bound_recovery(server, tmp_path):
     def script(n, req):
         return answer(req) if branches(server.bodies[-1]) else mismatch(req)

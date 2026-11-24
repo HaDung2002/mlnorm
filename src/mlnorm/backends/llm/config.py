@@ -21,10 +21,9 @@ _VALID_ON_REJECT = frozenset({"copy", "mfr", "ufal"})
 _VALID_CACHE = frozenset({"sqlite", "none"})
 _VALID_TORCH_DTYPE = frozenset({"bfloat16", "float16", "float32", "auto", None})
 _VALID_STRUCTURED_OUTPUT = frozenset({"none", "json_schema"})
-# Providers whose API is known to accept response_format json_schema with
-# strict=true: OpenAI Chat Completions. "local" is an OpenAI-*compatible*
-# endpoint whose support varies by server, so it is not assumed.
-_JSON_SCHEMA_PROVIDERS = frozenset({"openai"})
+# Both providers use the OpenAI-compatible adapter. Enable json_schema for
+# local endpoints only when the server supports it and the caller opts in.
+_JSON_SCHEMA_PROVIDERS = frozenset({"openai", "local"})
 
 # Config fields that are defined but NOT YET IMPLEMENTED.
 # Setting any of these to a non-default value raises NotImplementedError
@@ -145,10 +144,10 @@ class LlmConfig:
     # Token mode only: constrain the reply with provider-side Structured
     # Outputs. "none" (default): prompt + validator, as before. "json_schema":
     # OpenAI response_format {type: json_schema, strict: true} describing the
-    # {"items": [...]} envelope, pinned to the request's target count —
-    # provider "openai" only; anything else is a configuration error, and a
-    # rejected schema fails the request (no silent retry without it). String
-    # mode never sends it. The validator runs on every reply either way.
+    # {"items": [...]} envelope, pinned to the request's target count.
+    # Supported by "openai" and opt-in for "local" servers that accept it.
+    # A rejected schema fails the request. String mode never sends it, and
+    # the token-slot validator runs on every token-mode reply.
     structured_output: str = "none"
     # With json_schema: pin the item count (minItems = maxItems = targets).
     # Set false only deliberately, e.g. if the API rejects the count keywords;
@@ -475,10 +474,9 @@ def validate_config(cfg: LlmConfig) -> None:
         )
     if cfg.structured_output == "json_schema" and cfg.provider not in _JSON_SCHEMA_PROVIDERS:
         raise ValueError(
-            f"structured_output='json_schema' is implemented for provider(s) "
-            f"{sorted(_JSON_SCHEMA_PROVIDERS)} (OpenAI Chat Completions "
-            f"Structured Outputs) only, not {cfg.provider!r}. OpenAI-compatible "
-            f"servers are not assumed to support it; use structured_output: none."
+            f"structured_output='json_schema' is available for providers "
+            f"{sorted(_JSON_SCHEMA_PROVIDERS)}, not {cfg.provider!r}. "
+            f"Use structured_output: none with {cfg.provider!r}."
         )
     if not isinstance(cfg.structured_output_exact_count, bool):
         raise ValueError(

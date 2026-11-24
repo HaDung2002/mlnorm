@@ -1332,6 +1332,17 @@ class TestConfigValidation:
         with pytest.raises(ValueError, match="Invalid provider"):
             LlmBackend(model="Qwen2.5-72B-Instruct", provider="gemini", cache="none", on_reject="copy")
 
+    def test_local_json_schema_is_opt_in(self):
+        options = {"provider": "local", "model": "local-model", "endpoint": _TEST_ENDPOINT}
+        assert LlmBackend(**options).cfg.structured_output == "none"
+        backend = LlmBackend(**options, structured_output="json_schema")
+        assert backend.cfg.structured_output == "json_schema"
+
+    @pytest.mark.parametrize("provider", ["anthropic", "huggingface"])
+    def test_json_schema_rejects_other_providers(self, provider):
+        with pytest.raises(ValueError, match=rf"structured_output='json_schema'.*{provider}"):
+            LlmBackend(provider=provider, model="test-model", structured_output="json_schema")
+
     def test_unimplemented_shots_raises(self):
         with pytest.raises(NotImplementedError, match="shots.*not yet implemented"):
             LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", shots=10, endpoint=_TEST_ENDPOINT,
