@@ -1302,3 +1302,94 @@ def test_a_command_line_checkpoint_is_not_taken_for_an_old_api_one():
     assert _predates_api_configuration(cli, api_now) is None
     assert _predates_api_configuration(old_api, cli) is None
     assert _predates_api_configuration(api_now, api_now) is None
+
+
+# ---------------------------------------------------------------------------
+# L5: a checkpoint records the endpoint the run actually used
+# ---------------------------------------------------------------------------
+# Before L5 every LlmConfig defaulted endpoint to http://localhost:8000/v1: an
+# openai config without one recorded (and sent to) that address, and 'local'
+# needed none. Now openai resolves to the OpenAI API and local must name its
+# server, so resuming compares the address requests go to.
+
+OPENAI_API = "https://api.openai.com/v1"
+PRE_L5_DEFAULT = "http://localhost:8000/v1"
+
+
+def llm_nz(fake, **cfg):
+    nz = Normalizer(lang="en", backend="llm", backend_config={
+        "provider": "openai", "model": "gpt-x", "context_window_tokens": 32768,
+        "max_output_tokens": 8192, "cache": "none", "on_reject": "copy",
+        "batch_sentences": 1, **cfg})
+    nz._ensure_backend()._provider = fake
+    return nz
+
+
+def _endpoint_in(files, name):
+    return _header(files, name)["binding"]["identity"]["config"]["endpoint"]
+
+
+@pytest.mark.parametrize("first, then", [
+    ({}, {"endpoint": OPENAI_API}),
+    ({"endpoint": OPENAI_API}, {}),
+    ({"endpoint": None}, {}),
+], ids=["omitted-then-written", "written-then-omitted", "null-then-omitted"])
+def test_the_openai_default_written_out_or_not_is_one_checkpoint(files, first, then):
+    with pytest.raises(Exception):
+        run(files, None, "c1.jsonl", nz=llm_nz(Fake(fail={SIDS[5]}), **first))
+    assert _endpoint_in(files, "c1.jsonl") == OPENAI_API
+    fake = Fake()
+    run(files, None, "c2.jsonl", "c1.jsonl", nz=llm_nz(fake, **then))
+    assert fake.sids == SIDS[4:]
+
+
+def _with_endpoint(files, name, new_name, endpoint):
+    lines = (files["tmp"] / name).read_bytes().split(b"\n")
+    header = json.loads(lines[0])
+    header["binding"]["identity"]["config"]["endpoint"] = endpoint
+    (files["tmp"] / new_name).write_bytes(b"\n".join([json.dumps(header).encode()] + lines[1:]))
+
+
+@pytest.mark.parametrize("recorded", [PRE_L5_DEFAULT, "https://proxy.example.com/v1"],
+                         ids=["pre-L5-openai-default", "other-override"])
+def test_a_checkpoint_from_another_actual_endpoint_is_refused(files, recorded):
+    """An openai checkpoint written before L5 without an endpoint went to localhost:8000."""
+    with pytest.raises(Exception):
+        run(files, None, "c1.jsonl", nz=llm_nz(Fake(fail={SIDS[5]})))
+    _with_endpoint(files, "c1.jsonl", "old.jsonl", recorded)
+    fake = Fake()
+    with pytest.raises(CheckpointError, match="incompatible.*identity.config.endpoint"):
+        run(files, None, "c2.jsonl", "old.jsonl", nz=llm_nz(fake))
+    assert fake.sids == [] and not (files["tmp"] / "c2.jsonl").exists()
+
+
+def test_a_local_checkpoint_resumes_once_its_endpoint_is_written_out(files):
+    """
+    'local' without an endpoint recorded the pre-L5 default. It now has to be
+    named; naming that same URL resumes the checkpoint, anything else does not.
+    """
+    with pytest.raises(Exception):
+        run(files, None, "c1.jsonl",
+            nz=llm_nz(Fake(fail={SIDS[5]}), provider="local", endpoint=PRE_L5_DEFAULT))
+    assert _endpoint_in(files, "c1.jsonl") == PRE_L5_DEFAULT
+    with pytest.raises(ValueError, match="provider 'local' needs an explicit endpoint"):
+        llm_nz(Fake(), provider="local")
+    other = Fake()
+    with pytest.raises(CheckpointError, match="identity.config.endpoint"):
+        run(files, None, "c2.jsonl", "c1.jsonl",
+            nz=llm_nz(other, provider="local", endpoint="http://127.0.0.1:8000/v1"))
+    fake = Fake()
+    run(files, None, "c3.jsonl", "c1.jsonl",
+        nz=llm_nz(fake, provider="local", endpoint=PRE_L5_DEFAULT))
+    assert other.sids == [] and fake.sids == SIDS[4:]
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "huggingface"])
+def test_providers_that_ignore_the_endpoint_resume_as_before(files, provider):
+    """Their clean configs record the pre-L5 default, as they did: resume is unchanged."""
+    with pytest.raises(Exception):
+        run(files, None, "c1.jsonl", nz=llm_nz(Fake(fail={SIDS[5]}), provider=provider))
+    assert _endpoint_in(files, "c1.jsonl") == PRE_L5_DEFAULT
+    fake = Fake()
+    run(files, None, "c2.jsonl", "c1.jsonl", nz=llm_nz(fake, provider=provider))
+    assert fake.sids == SIDS[4:]

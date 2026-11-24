@@ -80,6 +80,7 @@ from mlnorm.backends.llm.providers import (
     IncompleteGenerationError,
     ModelLimits,
     TokenCount,
+    is_loopback_endpoint,
     is_transient_provider_error,
     make_provider,
     retry_after_seconds,
@@ -304,7 +305,12 @@ class LlmBackend(Backend):
             # String mode can condition the prompt on preceding sentences;
             # token mode normalizes a fixed token list and cannot.
             supports_document_context=(self.cfg.mode == "string"),
-            requires_network=(self.cfg.provider not in ("local", "huggingface")),
+            # By the endpoint's host for the providers that use one: a local
+            # provider can point at another machine, and openai at this one.
+            requires_network=(
+                not is_loopback_endpoint(self.cfg.endpoint)
+                if self.cfg.provider in ("openai", "local")
+                else self.cfg.provider != "huggingface"),
             deterministic=False,
             batchable=True,
             alignment_fidelity="derived" if self.cfg.mode == "string" else "native",

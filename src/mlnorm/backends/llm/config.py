@@ -41,6 +41,38 @@ _UNIMPLEMENTED_FIELDS: dict[str, object] = {
 }
 
 
+#: Where provider "openai" sends requests when the configuration gives no
+#: endpoint (or null). Written out, so the client, the cache key and a
+#: checkpoint all name the same address — and OPENAI_BASE_URL in the
+#: environment cannot send the run elsewhere unrecorded.
+OPENAI_DEFAULT_ENDPOINT = "https://api.openai.com/v1"
+
+#: What an omitted endpoint was recorded as before it was resolved per
+#: provider. The "anthropic" and "huggingface" providers ignore the endpoint;
+#: they keep this value so that the cache keys and checkpoint identities of
+#: existing configurations stay the same. It is never a request target.
+_HISTORICAL_DEFAULT_ENDPOINT = "http://localhost:8000/v1"
+
+#: Providers that send requests to the configured endpoint.
+_ENDPOINT_PROVIDERS = frozenset({"openai", "local"})
+
+
+class _Unset:
+    """The default of a field the configuration did not set (told apart from null)."""
+
+    def __repr__(self) -> str:
+        return "<unset>"
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+
+_UNSET = _Unset()
+
+
 @dataclass(frozen=True)
 class LlmConfig:
     """
@@ -62,7 +94,10 @@ class LlmConfig:
     # provider / model — required (see __post_init__)
     provider: Optional[str] = None          # openai | anthropic | local | huggingface
     model: Optional[str] = None
-    endpoint: Optional[str] = "http://localhost:8000/v1"  # default for provider="local"
+    # Resolved in __post_init__ (see resolve_endpoint): openai without one ->
+    # OPENAI_DEFAULT_ENDPOINT; local must give one; anthropic/huggingface
+    # ignore it.
+    endpoint: Optional[str] = _UNSET  # type: ignore[assignment]
     api_key: Optional[str] = None           # direct API key (or use api_key_file)
     api_key_file: Optional[str] = None      # path to file containing the API key
     # huggingface provider options
@@ -167,8 +202,10 @@ class LlmConfig:
             )
         # Checked here, so every way of building a configuration (API, CLI
         # YAML, a cascade stage, a direct LlmConfig) refuses it before any
-        # client exists.
-        check_endpoint(self.endpoint)
+        # client exists. Credentials first: no later message may quote it.
+        check_endpoint(self.endpoint if isinstance(self.endpoint, str) else None)
+        object.__setattr__(self, "endpoint",
+                           resolve_endpoint(self.provider, self.endpoint))
 
 
 # Query parameters that carry credentials, matched on the parameter name
@@ -249,6 +286,79 @@ def check_endpoint(endpoint: Optional[str]) -> None:
             f"OPENAI_API_KEY). The endpoint is not repeated here because it "
             f"holds the credential."
         )
+
+
+def endpoint_shape_problem(endpoint: str) -> Optional[str]:
+    """
+    Why *endpoint* is not a usable http(s) URL with a host, or None.
+
+    The answer describes the problem without quoting the URL.
+    """
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in endpoint):
+        return "it contains spaces or control characters"
+    try:
+        parts = urlsplit(endpoint)
+        parts.port                                    # raises on a bad port
+    except ValueError:
+        return "it is not a valid URL (check the host and the port)"
+    if parts.scheme.lower() not in ("http", "https"):
+        return "it must start with http:// or https://"
+    if not parts.hostname:
+        return "it has no host"
+    return None
+
+
+def resolve_endpoint(provider: Optional[str], endpoint) -> Optional[str]:
+    """
+    The endpoint a configuration with *provider* and *endpoint* uses.
+
+    * ``openai``: omitted or null -> :data:`OPENAI_DEFAULT_ENDPOINT`, whatever
+      OPENAI_BASE_URL says; an explicit URL is kept.
+    * ``local``: an explicit URL is required (``http://127.0.0.1:8000/v1``
+      for a server on this machine); omitted, null or blank is refused.
+    * ``anthropic``, ``huggingface`` (and an unknown provider, refused later):
+      the endpoint is ignored by the provider and kept as given; omitted is
+      recorded as before (:data:`_HISTORICAL_DEFAULT_ENDPOINT`).
+
+    An explicit URL for ``openai`` or ``local`` must be http(s) with a host.
+    Credentials are checked separately (:func:`check_endpoint`), first.
+
+    Raises:
+        ValueError: ``local`` without an endpoint, or an unusable URL. The
+            message does not quote the URL.
+    """
+    if provider not in _ENDPOINT_PROVIDERS:
+        return _HISTORICAL_DEFAULT_ENDPOINT if endpoint is _UNSET else endpoint
+    if endpoint is _UNSET or endpoint is None:
+        if provider == "openai":
+            return OPENAI_DEFAULT_ENDPOINT
+        raise ValueError(
+            "provider 'local' needs an explicit endpoint: the URL of the "
+            "OpenAI-compatible server, e.g. endpoint: http://127.0.0.1:8000/v1 "
+            "for one on this machine. There is no default, so a run never "
+            "sends text to a server it was not told about. Use provider "
+            "'openai' (no endpoint) for the OpenAI API."
+        )
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        if provider == "local":
+            raise ValueError(
+                "provider 'local' needs an explicit endpoint, and the one "
+                "given is empty: set it to the server's URL, e.g. "
+                "http://127.0.0.1:8000/v1."
+            )
+        raise ValueError(
+            "The 'openai' endpoint is empty. Leave it out (or set it to null) "
+            f"to use the OpenAI API ({OPENAI_DEFAULT_ENDPOINT}), or give the "
+            "server's URL."
+        )
+    problem = endpoint_shape_problem(endpoint)
+    if problem is not None:
+        raise ValueError(
+            f"The '{provider}' endpoint is not usable: {problem}. Give the "
+            f"server's base URL, e.g. http://127.0.0.1:8000/v1. The endpoint "
+            f"is not repeated here."
+        )
+    return endpoint
 
 
 def validate_config(cfg: LlmConfig) -> None:
@@ -383,16 +493,6 @@ def validate_config(cfg: LlmConfig) -> None:
         raise ValueError(
             f"prompt_overhead_tokens must be a non-negative integer, got "
             f"{cfg.prompt_overhead_tokens!r}."
-        )
-
-    # Provider-specific validation: local requires endpoint
-    if cfg.provider == "local" and not cfg.endpoint:
-        raise ValueError(
-            "provider='local' requires an endpoint (e.g. "
-            "'http://localhost:8000/v1'). Without an endpoint, requests "
-            "would be sent to the OpenAI API, violating the expectation "
-            "that 'local' keeps data on-premises. Use provider='openai' "
-            "if you intend to use the OpenAI API."
         )
 
     # Unimplemented features: reject non-default values

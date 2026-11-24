@@ -11,6 +11,7 @@ from __future__ import annotations
 import enum
 import functools
 import hashlib
+import ipaddress
 import logging
 import sys
 from abc import ABC, abstractmethod
@@ -240,6 +241,89 @@ class LlmProvider(ABC):
         ...
 
 
+def _endpoint_host(endpoint: Optional[str]) -> Optional[str]:
+    """The hostname of *endpoint* as the HTTP client will connect to it, or None."""
+    if not isinstance(endpoint, str):
+        return None
+    try:
+        from urllib.parse import urlsplit
+        return urlsplit(endpoint).hostname or None
+    except ValueError:
+        return None
+
+
+def _host_ip(host: str):
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    mapped = getattr(ip, "ipv4_mapped", None)          # ::ffff:127.0.0.1
+    return mapped if mapped is not None else ip
+
+
+def is_loopback_endpoint(endpoint: Optional[str]) -> bool:
+    """
+    True if *endpoint* reaches this machine: its parsed hostname is exactly
+    ``localhost`` or a loopback IP (``127.0.0.0/8``, ``::1``, also written as
+    IPv4-mapped IPv6). Only the host counts — not a name that merely contains
+    "localhost", nor the word in the path or query. ``0.0.0.0`` and ``::``
+    name no host to connect to and are not loopback; a server bound to all
+    interfaces is reached at ``127.0.0.1``.
+    """
+    host = _endpoint_host(endpoint)
+    if host is None:
+        return False
+    if host == "localhost":
+        return True
+    ip = _host_ip(host)
+    return ip is not None and ip.is_loopback
+
+
+def _is_unspecified_endpoint(endpoint: Optional[str]) -> bool:
+    host = _endpoint_host(endpoint)
+    ip = _host_ip(host) if host else None
+    return ip is not None and ip.is_unspecified
+
+
+def check_endpoint_network(endpoint: Optional[str], provider_name: str) -> None:
+    """
+    Apply the network policy to a request for *endpoint*: a loopback host is
+    always allowed; any other host only where the policy allows remote APIs.
+    The error does not quote the endpoint.
+    """
+    if is_loopback_endpoint(endpoint):
+        return
+    try:
+        check_remote_api_allowed(provider_name)
+    except RuntimeError as exc:
+        if _is_unspecified_endpoint(endpoint):
+            raise RuntimeError(
+                f"{exc} The endpoint's host is 0.0.0.0 or ::, which is not a "
+                f"loopback address: to reach a server on this machine that "
+                f"listens on all interfaces, use http://127.0.0.1:<port>/..."
+            ) from None
+        raise
+
+
+def _loopback_http_client(openai_module):
+    """
+    The HTTP client for a loopback endpoint: requests stay on this machine.
+
+    The network policy allows a loopback endpoint because nothing leaves the
+    machine, so the client must not undo that. It takes no proxy from the
+    environment (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY would otherwise carry the
+    request, text included, to the proxy's host), and it does not follow
+    redirects (a local server could otherwise forward it anywhere): a 3xx
+    reply fails the call. ``trust_env=False`` also leaves out .netrc and the
+    SSL_CERT_* variables. Otherwise the SDK's own defaults (timeout, limits).
+    """
+    factory = getattr(openai_module, "DefaultHttpxClient", None)
+    if factory is None:                       # openai SDKs before DefaultHttpxClient
+        import httpx
+        factory = httpx.Client
+    return factory(trust_env=False, follow_redirects=False)
+
+
 class OpenAIProvider(LlmProvider):
     """
     Provider for OpenAI API and OpenAI-compatible endpoints (vLLM, Ollama, TGI).
@@ -257,8 +341,12 @@ class OpenAIProvider(LlmProvider):
         timeout: float = 60.0,
         api_key: Optional[str] = None,
     ):
+        from mlnorm.backends.llm.config import OPENAI_DEFAULT_ENDPOINT
+
         self.model = model
-        self.endpoint = endpoint
+        # No endpoint means the OpenAI API, named explicitly so that the SDK
+        # never falls back to OPENAI_BASE_URL (see make_provider for "local").
+        self.endpoint = OPENAI_DEFAULT_ENDPOINT if endpoint is None else endpoint
         self.timeout = timeout
         self.api_key = api_key
         self._client = None
@@ -280,11 +368,13 @@ class OpenAIProvider(LlmProvider):
                     "The 'openai' package is required for the OpenAI/local provider. "
                     "Install it with: pip install mlnorm[llm]"
                 )
-            kwargs = {}
-            if self.endpoint:
-                kwargs["base_url"] = self.endpoint
+            # Always explicit: the address the cache and checkpoint record is
+            # the one requests go to, whatever OPENAI_BASE_URL says.
+            kwargs = {"base_url": self.endpoint}
             if self.api_key:
                 kwargs["api_key"] = self.api_key
+            if is_loopback_endpoint(self.endpoint):
+                kwargs["http_client"] = _loopback_http_client(openai)
             # max_retries=0: the backend's retry loop is the only one, so every
             # attempt is one SDK call it can count, classify and log (the
             # SDK's own retries would multiply attempts out of sight).
@@ -293,13 +383,8 @@ class OpenAIProvider(LlmProvider):
         return self._client
 
     def _is_local_endpoint(self) -> bool:
-        """Return True if the endpoint points to localhost."""
-        if not self.endpoint:
-            return False
-        return any(
-            h in self.endpoint
-            for h in ("localhost", "127.0.0.1", "[::1]", "0.0.0.0")
-        )
+        """True if the endpoint's host is this machine (:func:`is_loopback_endpoint`)."""
+        return is_loopback_endpoint(self.endpoint)
 
     def complete(
         self,
@@ -313,9 +398,9 @@ class OpenAIProvider(LlmProvider):
         timeout: Optional[float] = None,
         response_format: Optional[dict] = None,
     ) -> LlmResponse:
-        # Block remote API calls in offline/explicit mode (allow localhost)
-        if not self._is_local_endpoint():
-            check_remote_api_allowed("OpenAI")
+        # Block remote API calls in offline/explicit mode, judged on the
+        # endpoint's parsed host; a loopback host is always allowed.
+        check_endpoint_network(self.endpoint, "OpenAI-compatible")
         client = self._get_client()
         kwargs = {"model": self.model}
         if self._luna_medium:
@@ -947,8 +1032,13 @@ def make_provider(
         api_key: API key for the provider (falls back to environment variable if not set).
     """
     if provider in ("openai", "local"):
+        from mlnorm.backends.llm.config import resolve_endpoint
+
+        # The same resolution as LlmConfig: openai without one -> the OpenAI
+        # API; local without one is refused before any client exists.
         return OpenAIProvider(
-            model=model, endpoint=endpoint, timeout=timeout, api_key=api_key,
+            model=model, endpoint=resolve_endpoint(provider, endpoint),
+            timeout=timeout, api_key=api_key,
         )
     if provider == "anthropic":
         return AnthropicProvider(model=model, timeout=timeout, api_key=api_key)

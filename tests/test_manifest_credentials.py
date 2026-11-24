@@ -151,6 +151,37 @@ def test_trace_header_follows_the_same_checksum_rule(run, tmp_path, inline_key):
         assert "backend_config_checksum_withheld" not in header
 
 
+def test_the_run_records_the_endpoint_it_used(run, tmp_path, monkeypatch):
+    """
+    L5: openai without an endpoint sends to the OpenAI API whatever
+    OPENAI_BASE_URL says, and the trace and the checkpoint name that address.
+    The manifest keeps the file as written.
+    """
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    from mlnorm.llm_trace import load_trace
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://elsewhere.example/v1")
+    r = run(f"provider: openai\nmodel: gpt-x\ncache: none\n{LIMITS}",
+            "--llm-trace-dir", str(tmp_path / "trace"),
+            "--checkpoint", str(tmp_path / "c1.jsonl"))
+    assert r["code"] == 0, r["printed"]
+    header, _ = load_trace(str(tmp_path / "trace"))
+    assert header["backend_settings"]["endpoint"] == "https://api.openai.com/v1"
+    binding = json.loads((tmp_path / "c1.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert binding["binding"]["identity"]["backend"]["config"]["endpoint"] == (
+        "https://api.openai.com/v1")
+    assert "endpoint" not in r["snapshot"]["content"]
+    assert "elsewhere.example" not in r["text"]
+
+
+def test_local_without_an_endpoint_is_refused_and_nothing_is_recorded(run):
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    r = run(f"provider: local\nmodel: m\ncache: none\n{LIMITS}")
+    assert r["code"] == 2
+    assert "provider 'local' needs an explicit endpoint" in r["printed"]
+    assert "Traceback" not in r["printed"]
+    assert r["text"] is None and r["output"] is None
+
+
 # The parse shows only the final value of a key, and no comment. A key that
 # is overridden, merged over or commented out is still in the file, so the
 # file's checksum would still fingerprint it.

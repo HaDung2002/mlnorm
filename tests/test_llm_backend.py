@@ -487,14 +487,14 @@ class TestLlmBackendAttributes:
             LlmBackend(provider="local", model="Qwen2.5-72B-Instruct", cache="none", on_reject="copy", unknown_key="value",
                         endpoint=_TEST_ENDPOINT)
 
-    def test_rejects_local_without_endpoint(self):
-        with pytest.raises(ValueError, match="provider='local' requires an endpoint"):
-            LlmBackend(model="Qwen2.5-72B-Instruct", provider="local", endpoint=None, cache="none", on_reject="copy")
-
-    def test_local_provider_gets_the_default_endpoint(self):
-        """provider='local' without an endpoint uses the local default one."""
-        b = LlmBackend(provider="local", model="m", cache="none", on_reject="copy")
-        assert b.cfg.endpoint == "http://localhost:8000/v1"
+    @pytest.mark.parametrize("given", [{}, {"endpoint": None}, {"endpoint": ""},
+                                       {"endpoint": "   "}],
+                             ids=["omitted", "null", "empty", "blank"])
+    def test_rejects_local_without_endpoint(self, given):
+        """provider='local' has no default endpoint (L5)."""
+        with pytest.raises(ValueError, match="provider 'local' needs an explicit endpoint"):
+            LlmBackend(model="Qwen2.5-72B-Instruct", provider="local", cache="none",
+                       on_reject="copy", **given)
 
 
 SECRET = "SECRET-VALUE-NOT-TO-BE-SHOWN"
@@ -521,7 +521,6 @@ _GOOD_ENDPOINTS = [
     "http://localhost:8000/v1",
     "https://r.openai.azure.com/openai/deployments/d?api-version=2024-02-01",
     "http://127.0.0.1:9/v1?route=a",
-    "//api.example.com/v1",
     "https://api.example.com/v1/models@latest",                 # '@' after the host
 ]
 _LIMITS = {"context_window_tokens": 4096, "max_output_tokens": 512}
@@ -582,6 +581,330 @@ class TestEndpointCredentials:
         with pytest.raises(ValueError, match="contains credentials") as exc:
             nz.check_requirements(input_is_tokenized=True)
         assert SECRET not in str(exc.value) and made == []
+
+
+# ---------------------------------------------------------------------------
+# L5: the endpoint a run uses is resolved once, per provider
+# ---------------------------------------------------------------------------
+
+OPENAI_API = "https://api.openai.com/v1"
+
+# Not usable as a base URL; refused without quoting them. "//host" has no
+# scheme, so the SDK cannot send to it either.
+_MALFORMED_ENDPOINTS = [
+    "//api.example.com/v1",
+    "localhost:8000/v1",
+    "ftp://files.example.com/v1",
+    "http:///v1",
+    "http://h.example.com:99999/v1",
+    "http://h.example.com /v1",
+    "http://h.example.com/v1\n",
+]
+
+_LOOPBACK = ["http://localhost:8000/v1", "http://LOCALHOST:8000/v1",
+             "http://127.0.0.1:8000/v1", "http://127.0.0.2:8000/v1",
+             "http://[::1]:8000/v1", "http://[::ffff:127.0.0.1]:8000/v1"]
+# Hosts that are not this machine, whatever the URL contains.
+_NOT_LOOPBACK = ["http://localhost.evil.example/v1", "http://evil.example/localhost/v1",
+                 "http://evil.example/v1?host=127.0.0.1", "http://127.0.0.1.nip.io/v1",
+                 "http://my-localhost:8000/v1", "http://0.0.0.0:8000/v1",
+                 "http://[::]:8000/v1", "http://10.0.0.5:8000/v1", OPENAI_API]
+
+
+@pytest.fixture
+def fake_openai(monkeypatch):
+    """An in-process 'openai' SDK: records each client's arguments and calls."""
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    clients = []
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.max_retries = kwargs.get("max_retries")
+            self.calls = []
+            clients.append(self)
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            self.calls.append(kwargs)
+            message = SimpleNamespace(content="ok", refusal=None)
+            return SimpleNamespace(choices=[SimpleNamespace(
+                message=message, finish_reason="stop", logprobs=None)], usage=None)
+
+    class FakeHttpClient:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    module = types.ModuleType("openai")
+    module.OpenAI = FakeOpenAI
+    module.DefaultHttpxClient = FakeHttpClient
+    monkeypatch.setitem(sys.modules, "openai", module)
+    return clients
+
+
+class TestEndpointResolution:
+    """Which address a run sends to, and that client, cache and checkpoint agree on it."""
+
+    @pytest.mark.parametrize("given", [{}, {"endpoint": None}], ids=["omitted", "null"])
+    def test_openai_without_endpoint_is_the_openai_api(self, given):
+        assert LlmConfig(provider="openai", model="m", **given).endpoint == OPENAI_API
+        assert make_provider("openai", "m", **given).endpoint == OPENAI_API
+
+    @pytest.mark.parametrize("given", [{}, {"endpoint": None}], ids=["omitted", "null"])
+    def test_the_client_gets_it_whatever_OPENAI_BASE_URL_says(
+            self, fake_openai, monkeypatch, given):
+        monkeypatch.setenv("OPENAI_BASE_URL", "http://elsewhere.example/v1")
+        backend = LlmBackend(provider="openai", model="m", cache="none", **given, **_LIMITS)
+        backend._get_provider()._get_client()
+        assert fake_openai[-1].kwargs["base_url"] == OPENAI_API
+
+    def test_the_real_sdk_keeps_the_explicit_base_url(self, monkeypatch):
+        """The SDK reads OPENAI_BASE_URL only when no base_url is given (no request is sent)."""
+        pytest.importorskip("openai", reason="needs the openai SDK: pip install 'mlnorm[llm]'")
+        monkeypatch.setenv("OPENAI_BASE_URL", "http://elsewhere.example/v1")
+        client = make_provider("openai", "m", api_key="sk-test-not-a-key")._get_client()
+        assert str(client.base_url).rstrip("/") == OPENAI_API
+
+    @pytest.mark.parametrize("provider, endpoint", [
+        ("openai", "https://proxy.example.com/v1"),
+        ("openai", "http://127.0.0.1:8000/v1"),
+        ("local", "http://127.0.0.1:8000/v1"),
+        ("local", "http://gpu-server.example:8000/v1"),
+    ])
+    def test_an_explicit_endpoint_is_kept_and_reaches_the_client(
+            self, fake_openai, provider, endpoint):
+        backend = LlmBackend(provider=provider, model="m", endpoint=endpoint,
+                             cache="none", **_LIMITS)
+        assert backend.cfg.endpoint == endpoint
+        backend._get_provider()._get_client()
+        assert fake_openai[-1].kwargs["base_url"] == endpoint
+
+    @pytest.mark.parametrize("given", [{}, {"endpoint": None}, {"endpoint": ""}],
+                             ids=["omitted", "null", "empty"])
+    def test_local_without_endpoint_is_refused_before_any_client(
+            self, fake_openai, monkeypatch, given):
+        import mlnorm.backends.llm.backend as backend_module
+        made = []
+        monkeypatch.setattr(backend_module, "make_provider",
+                            lambda *a, **k: made.append((a, k)))
+        with pytest.raises(ValueError, match="provider 'local' needs an explicit endpoint"):
+            LlmBackend(provider="local", model="m", cache="none", **given, **_LIMITS)
+        with pytest.raises(ValueError, match="provider 'local' needs an explicit endpoint"):
+            make_provider("local", "m", endpoint=given.get("endpoint"))
+        assert made == [] and fake_openai == []
+
+    def test_openai_with_an_empty_endpoint_is_refused(self):
+        with pytest.raises(ValueError, match="'openai' endpoint is empty"):
+            LlmConfig(provider="openai", model="m", endpoint="  ")
+
+    @pytest.mark.parametrize("provider", ["openai", "local"])
+    @pytest.mark.parametrize("endpoint", _MALFORMED_ENDPOINTS)
+    def test_a_malformed_endpoint_is_refused_without_quoting_it(self, provider, endpoint):
+        with pytest.raises(ValueError, match="endpoint is not usable") as exc:
+            LlmConfig(provider=provider, model="m", endpoint=endpoint)
+        assert endpoint.strip() not in str(exc.value)
+
+    def test_credentials_are_refused_before_the_shape_is_judged(self):
+        """A malformed URL holding a key gets the credential message, which never quotes it."""
+        with pytest.raises(ValueError, match="contains credentials") as exc:
+            LlmConfig(provider="local", model="m", endpoint=f"//user:{SECRET}@host/v1")
+        assert SECRET not in str(exc.value)
+
+    def test_omitted_and_written_out_default_are_the_same_run(self):
+        """Same config, cache key and checkpoint identity: nothing tells them apart."""
+        from mlnorm.checkpoint import backend_identity
+        from mlnorm.normalizer import Normalizer
+        omitted = {"provider": "openai", "model": "m", "cache": "none", **_LIMITS}
+        written = {**omitted, "endpoint": OPENAI_API}
+        nz_omitted = Normalizer("en", backend="llm", backend_config=omitted)
+        nz_written = Normalizer("en", backend="llm", backend_config=written)
+        a, b = nz_omitted._ensure_backend(), nz_written._ensure_backend()
+        assert a.cfg == b.cfg
+        key = ("sys", "user", 64, False, "proto", True, None)
+        assert a._cache_key_args(*key) == b._cache_key_args(*key)
+        assert a._cache_key_args(*key)[1]["endpoint"] == OPENAI_API
+        assert backend_identity(nz_omitted, lang="en") == backend_identity(nz_written, lang="en")
+        assert backend_identity(nz_omitted, lang="en")["config"]["endpoint"] == OPENAI_API
+
+    @pytest.mark.parametrize("endpoint", _LOOPBACK)
+    def test_offline_policy_allows_a_loopback_host(self, fake_openai, monkeypatch, endpoint):
+        monkeypatch.setenv("MLNORM_NETWORK_POLICY", "offline")
+        provider = make_provider("local", "m", endpoint=endpoint)
+        assert provider.complete("sys", "user").text == "ok"
+        assert fake_openai[-1].kwargs["base_url"] == endpoint and len(fake_openai[-1].calls) == 1
+
+    @pytest.mark.parametrize("endpoint", _NOT_LOOPBACK)
+    @pytest.mark.parametrize("policy", ["offline", "explicit"])
+    def test_offline_policy_blocks_any_other_host(self, fake_openai, monkeypatch, endpoint, policy):
+        monkeypatch.setenv("MLNORM_NETWORK_POLICY", policy)
+        provider = make_provider("local", "m", endpoint=endpoint)
+        with pytest.raises(RuntimeError, match="Network access is restricted") as exc:
+            provider.complete("sys", "user")
+        assert fake_openai == []                          # no client, no request
+        host = endpoint.split("//", 1)[1].split("/", 1)[0]
+        assert host not in str(exc.value)
+
+    def test_unspecified_host_gets_the_loopback_hint(self, fake_openai, monkeypatch):
+        monkeypatch.setenv("MLNORM_NETWORK_POLICY", "offline")
+        with pytest.raises(RuntimeError, match="use http://127.0.0.1"):
+            make_provider("local", "m", endpoint="http://0.0.0.0:8000/v1").complete("s", "u")
+
+    def test_auto_policy_allows_a_remote_host(self, fake_openai, monkeypatch):
+        monkeypatch.setenv("MLNORM_NETWORK_POLICY", "auto")
+        assert make_provider("openai", "m").complete("sys", "user").text == "ok"
+        assert fake_openai[-1].kwargs["base_url"] == OPENAI_API
+
+    @pytest.mark.parametrize("provider, endpoint, remote", [
+        ("openai", None, True), ("openai", "http://127.0.0.1:8000/v1", False),
+        ("local", "http://127.0.0.2:8000/v1", False), ("local", "http://[::1]:8000/v1", False),
+        ("local", "http://10.0.0.5:8000/v1", True),
+        ("local", "http://localhost.evil.example/v1", True),
+        ("anthropic", None, True), ("huggingface", None, False),
+    ])
+    def test_requires_network_follows_the_host(self, provider, endpoint, remote):
+        given = {} if endpoint is None else {"endpoint": endpoint}
+        backend = LlmBackend(provider=provider, model="m", cache="none", **given, **_LIMITS)
+        assert backend.capabilities.requires_network is remote
+
+    @pytest.mark.parametrize("provider", ["anthropic", "huggingface"])
+    @pytest.mark.parametrize("given, recorded", [
+        ({}, "http://localhost:8000/v1"),                 # as recorded before L5
+        ({"endpoint": None}, None),
+        ({"endpoint": "http://anything.example/v1"}, "http://anything.example/v1"),
+    ], ids=["omitted", "null", "explicit"])
+    def test_providers_that_ignore_the_endpoint_record_it_as_before(
+            self, provider, given, recorded):
+        from mlnorm.checkpoint import backend_identity
+        from mlnorm.normalizer import Normalizer
+        nz = Normalizer("en", backend="llm", backend_config={
+            "provider": provider, "model": "m", "cache": "none", **given, **_LIMITS})
+        backend = nz._ensure_backend()
+        assert backend.cfg.endpoint == recorded
+        assert backend_identity(nz, lang="en")["config"]["endpoint"] == recorded
+        key = ("sys", "user", 64, False, "proto", True, None)
+        assert backend._cache_key_args(*key)[1]["endpoint"] == recorded
+
+    def test_providers_that_ignore_the_endpoint_still_ignore_it(self):
+        anthropic = make_provider("anthropic", "claude-x", endpoint="http://anything.example/v1")
+        assert isinstance(anthropic, AnthropicProvider) and not hasattr(anthropic, "endpoint")
+        hf = make_provider("huggingface", "org/model", endpoint="http://anything.example/v1")
+        assert not hasattr(hf, "endpoint")
+
+
+class TestLoopbackHttpClient:
+    """
+    A loopback endpoint is allowed offline because nothing leaves the machine;
+    its HTTP client keeps it that way: no proxy from the environment, and no
+    redirect followed. Remote endpoints keep the SDK's own client.
+    """
+
+    @pytest.mark.parametrize("endpoint", _LOOPBACK)
+    def test_a_loopback_client_takes_no_proxy_and_follows_no_redirect(self, fake_openai, endpoint):
+        make_provider("local", "m", endpoint=endpoint)._get_client()
+        http_client = fake_openai[-1].kwargs["http_client"]
+        assert http_client.kwargs == {"trust_env": False, "follow_redirects": False}
+
+    @pytest.mark.parametrize("endpoint", _NOT_LOOPBACK)
+    def test_a_remote_client_is_the_sdk_default(self, fake_openai, endpoint):
+        make_provider("local", "m", endpoint=endpoint)._get_client()
+        assert "http_client" not in fake_openai[-1].kwargs
+
+    # -- with the real SDK and HTTP servers on this machine --------------------
+
+    _CHAT = json.dumps({
+        "id": "c1", "object": "chat.completion", "created": 0, "model": "m",
+        "choices": [{"index": 0, "finish_reason": "stop",
+                     "message": {"role": "assistant", "content": "ok"}}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }).encode()
+
+    @staticmethod
+    def _server(reply):
+        """An HTTP server on 127.0.0.1 that records request targets and answers with *reply*."""
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def _answer(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                seen.append(self.path)
+                status, headers, body = reply()
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = do_CONNECT = _answer
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server, seen
+
+    @staticmethod
+    def _real_sdk():
+        pytest.importorskip("openai", reason="needs the openai SDK: pip install 'mlnorm[llm]'")
+        pytest.importorskip("httpx", reason="needs httpx (installed with openai): pip install 'mlnorm[llm]'")
+
+    @pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
+    def test_a_proxy_in_the_environment_does_not_carry_the_request(self, monkeypatch, host):
+        self._real_sdk()
+        target, to_target = self._server(
+            lambda: (200, {"Content-Type": "application/json"}, self._CHAT))
+        proxy, to_proxy = self._server(lambda: (502, {}, b"proxy"))
+        try:
+            for var in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+                        "ALL_PROXY", "all_proxy"):
+                monkeypatch.setenv(var, f"http://127.0.0.1:{proxy.server_port}")
+            for var in ("NO_PROXY", "no_proxy"):
+                monkeypatch.delenv(var, raising=False)
+            monkeypatch.setenv("MLNORM_NETWORK_POLICY", "offline")
+            provider = make_provider("local", "m", api_key="not-a-real-key",
+                                     endpoint=f"http://{host}:{target.server_port}/v1")
+            assert provider.complete("sys", "user").text == "ok"
+            assert to_target == ["/v1/chat/completions"] and to_proxy == []
+        finally:
+            target.shutdown()
+            proxy.shutdown()
+
+    @pytest.mark.parametrize("status", [301, 302, 307, 308])
+    def test_a_redirect_is_not_followed(self, monkeypatch, status):
+        """The other server stands in for any host the local one could point to."""
+        self._real_sdk()
+        import openai
+        other, to_other = self._server(
+            lambda: (200, {"Content-Type": "application/json"}, self._CHAT))
+        target, to_target = self._server(lambda: (status, {
+            "Location": f"http://127.0.0.1:{other.server_port}/v1/chat/completions"}, b""))
+        try:
+            monkeypatch.setenv("MLNORM_NETWORK_POLICY", "offline")
+            provider = make_provider("local", "m", api_key="not-a-real-key",
+                                     endpoint=f"http://127.0.0.1:{target.server_port}/v1")
+            with pytest.raises(openai.APIStatusError) as exc:
+                provider.complete("sys", "user")
+            assert exc.value.status_code == status
+            assert to_target == ["/v1/chat/completions"] and to_other == []
+        finally:
+            target.shutdown()
+            other.shutdown()
+
+    def test_the_real_sdk_client_settings(self, monkeypatch):
+        self._real_sdk()
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+        loopback = make_provider("local", "m", api_key="not-a-real-key",
+                                 endpoint="http://127.0.0.1:8000/v1")._get_client()._client
+        assert loopback.trust_env is False and loopback.follow_redirects is False
+        remote = make_provider("openai", "m", api_key="not-a-real-key")._get_client()._client
+        assert remote.trust_env is True                   # unchanged: the SDK default
 
 
 class TestProviderAndModelRequired:
