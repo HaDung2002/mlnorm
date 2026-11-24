@@ -497,6 +497,93 @@ class TestLlmBackendAttributes:
         assert b.cfg.endpoint == "http://localhost:8000/v1"
 
 
+SECRET = "SECRET-VALUE-NOT-TO-BE-SHOWN"
+_BAD_ENDPOINTS = [
+    f"https://user:{SECRET}@api.example.com/v1",
+    f"https://{SECRET}@api.example.com/v1",
+    f"user:{SECRET}@api.example.com:8000/v1",                   # no scheme
+    f"https://api.example.com/v1?api_key={SECRET}",
+    f"https://api.example.com/v1?key={SECRET}",
+    f"https://api.example.com/v1?X-Api-Key={SECRET}",
+    f"https://api.example.com/v1?Access_Token={SECRET}",
+    f"https://api.example.com/v1?subscription-key={SECRET}",
+    f"https://api.example.com/v1?api-version=1&sig={SECRET}",   # SAS signature
+    f"https://api.example.com/v1?code={SECRET}",                # Functions key
+    f"//user:{SECRET}@api.example.com/v1",                      # scheme-relative
+    f"//{SECRET}@api.example.com/v1",
+    f"HTTPS://user:{SECRET}@api.example.com/v1",
+    f"https:/user:{SECRET}@api.example.com/v1",                 # one slash
+    f"https:\\\\user:{SECRET}@api.example.com/v1",              # backslashes
+    f"https://user:{SECRET}@[::1/v1",                           # urlsplit rejects it
+]
+_GOOD_ENDPOINTS = [
+    "https://api.openai.com/v1",
+    "http://localhost:8000/v1",
+    "https://r.openai.azure.com/openai/deployments/d?api-version=2024-02-01",
+    "http://127.0.0.1:9/v1?route=a",
+    "//api.example.com/v1",
+    "https://api.example.com/v1/models@latest",                 # '@' after the host
+]
+_LIMITS = {"context_window_tokens": 4096, "max_output_tokens": 512}
+
+
+class TestEndpointCredentials:
+    """An endpoint carrying credentials is refused before any client exists."""
+
+    @staticmethod
+    def _no_provider(monkeypatch):
+        import mlnorm.backends.llm.backend as backend_module
+        made = []
+        monkeypatch.setattr(backend_module, "make_provider",
+                            lambda *a, **k: made.append((a, k)))
+        return made
+
+    @pytest.mark.parametrize("endpoint", _BAD_ENDPOINTS)
+    def test_refused_without_repeating_it(self, endpoint, monkeypatch):
+        made = self._no_provider(monkeypatch)
+        for build in (
+            lambda: LlmConfig(provider="openai", model="m", endpoint=endpoint),
+            lambda: LlmBackend(provider="openai", model="m", endpoint=endpoint,
+                               cache="none", on_reject="copy"),
+        ):
+            with pytest.raises(ValueError, match="contains credentials") as exc:
+                build()
+            message = str(exc.value)
+            assert SECRET not in message and "api.example.com" not in message
+            assert "api_key_file" in message
+        assert made == []
+
+    @pytest.mark.parametrize("endpoint", _GOOD_ENDPOINTS)
+    def test_an_endpoint_without_credentials_is_kept_as_given(self, endpoint):
+        backend = LlmBackend(provider="openai", model="m", endpoint=endpoint,
+                             cache="none", on_reject="copy")
+        assert backend.cfg.endpoint == endpoint
+
+    @pytest.mark.parametrize("call", ["normalize", "normalize_tokens"])
+    def test_the_api_refuses_before_any_client_or_request(self, monkeypatch, call):
+        from mlnorm.normalizer import Normalizer
+        made = self._no_provider(monkeypatch)
+        nz = Normalizer("en", backend="llm", backend_config={
+            "provider": "openai", "model": "m", "endpoint": _BAD_ENDPOINTS[3],
+            "cache": "none", **_LIMITS})
+        with pytest.raises(ValueError, match="contains credentials") as exc:
+            if call == "normalize":
+                nz.normalize("u r late")
+            else:
+                nz.normalize_tokens([["u", "r"]])
+        assert SECRET not in str(exc.value) and made == []
+
+    def test_a_cascade_stage_is_refused_the_same_way(self, monkeypatch):
+        from mlnorm.normalizer import Normalizer
+        made = self._no_provider(monkeypatch)
+        nz = Normalizer("en", backend="cascade", backend_config={"stages": [
+            {"name": "llm", "provider": "openai", "model": "m",
+             "endpoint": _BAD_ENDPOINTS[0], "cache": "none", **_LIMITS}]})
+        with pytest.raises(ValueError, match="contains credentials") as exc:
+            nz.check_requirements(input_is_tokenized=True)
+        assert SECRET not in str(exc.value) and made == []
+
+
 class TestProviderAndModelRequired:
     """No placeholder provider or model is ever sent a request."""
 

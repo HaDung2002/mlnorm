@@ -60,9 +60,11 @@ def run(tmp_path, monkeypatch, capsys):
         except SystemExit as exc:
             code = exc.code
         out = capsys.readouterr()
-        text = manifest.read_text(encoding="utf-8")
-        return {"code": code, "text": text, "manifest": json.loads(text),
-                "snapshot": json.loads(text)["command"]["resolved"]["backend_config"],
+        # A run refused before it starts writes no manifest.
+        text = manifest.read_text(encoding="utf-8") if manifest.exists() else None
+        return {"code": code, "text": text, "manifest": json.loads(text) if text else None,
+                "snapshot": (json.loads(text)["command"]["resolved"]["backend_config"]
+                             if text else None),
                 "printed": out.out + out.err, "config": path,
                 "output": ((tmp_path / "out.jsonl").read_text(encoding="utf-8")
                            if (tmp_path / "out.jsonl").exists() else None)}
@@ -99,13 +101,32 @@ def test_clean_config_keeps_its_checksum(run, tmp_path):
     assert KEY not in r["text"]
 
 
-def test_endpoint_credentials_are_stripped(run):
-    r = run(f"provider: local\nmodel: m\n"
-            f"endpoint: http://user:{KEY}@localhost:9999/v1?key={KEY}#{KEY}\n"
-            f"cache: none\n{LIMITS}")
-    assert r["code"] == 0
-    snap = r["snapshot"]
-    assert KEY not in r["text"] and _sha256(r["config"]) not in r["text"]
+@pytest.mark.parametrize("endpoint", [
+    f"http://user:{KEY}@localhost:9999/v1",
+    f"http://localhost:9999/v1?key={KEY}",
+    f"http://user:{KEY}@localhost:9999/v1?key={KEY}#{KEY}",
+], ids=["user-info", "query-key", "both"])
+def test_an_endpoint_carrying_credentials_is_refused_and_not_recorded(run, endpoint):
+    """Refused while the backend is built: no output, no manifest, key not printed."""
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    r = run(f"provider: local\nmodel: m\nendpoint: {endpoint}\ncache: none\n{LIMITS}")
+    assert r["code"] == 2
+    assert "contains credentials" in r["printed"]
+    assert KEY not in r["printed"] and "localhost:9999" not in r["printed"]
+    assert "Traceback" not in r["printed"]
+    assert r["text"] is None and r["output"] is None
+
+
+def test_the_manifest_still_strips_endpoint_credentials(tmp_path):
+    """The snapshot itself stays defensive, for a config read without a backend."""
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    path = tmp_path / "llm.yaml"
+    path.write_text(f"provider: local\nmodel: m\n"
+                    f"endpoint: http://user:{KEY}@localhost:9999/v1?key={KEY}#{KEY}\n"
+                    f"cache: none\n{LIMITS}", encoding="utf-8")
+    snap = cmd._manifest_backend_config(str(path))
+    text = json.dumps(snap)
+    assert KEY not in text and _sha256(path) not in text
     assert snap["content"]["endpoint"] == "http://localhost:9999/v1"
     assert snap["redacted"]["fields"] == ["endpoint"] and "checksum" not in snap
 

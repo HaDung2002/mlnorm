@@ -5,8 +5,10 @@ LLM backend configuration (SS14 of LLM_BACKEND_SPEC.md).
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Optional
+from urllib.parse import parse_qsl, urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -163,6 +165,90 @@ class LlmConfig:
                 f"or the --backend-config YAML; missing or empty: "
                 f"{', '.join(missing)}."
             )
+        # Checked here, so every way of building a configuration (API, CLI
+        # YAML, a cascade stage, a direct LlmConfig) refuses it before any
+        # client exists.
+        check_endpoint(self.endpoint)
+
+
+# Query parameters that carry credentials, matched on the parameter name
+# (lowercased, letters and digits only): anything containing one of the parts,
+# or exactly one of the names (SAS signatures, Azure Functions keys). Matching
+# is by name: a secret in the path, or a bare value with no name, cannot be told
+# from a route and is not detected.
+_CREDENTIAL_PARAM_PARTS = ("key", "token", "secret", "passw", "pwd", "auth",
+                           "credential", "signature")
+_CREDENTIAL_PARAM_NAMES = frozenset({"sig", "code", "pass"})
+
+
+def _authorities(endpoint: str) -> list[str]:
+    """
+    The host part of *endpoint* as different readers may take it.
+
+    ``urlsplit`` reads ``https://u:p@host`` and ``//u:p@host``; read again with
+    ``//`` in front, it also finds the host of a scheme-less ``u:p@host/v1``
+    (which it would otherwise take as scheme ``u``). The manual reading drops a
+    leading scheme and any run of ``/`` or ``\\`` and stops at the first
+    ``/``, ``\\``, ``?`` or ``#``: it also covers strings ``urlsplit`` rejects
+    and lenient forms such as ``https:/u:p@host``. Credentials found by any
+    reading count.
+    """
+    out = []
+    for text in (endpoint, "//" + endpoint):
+        try:
+            out.append(urlsplit(text).netloc)
+        except ValueError:
+            pass
+    rest = re.sub(r"^[A-Za-z][A-Za-z0-9+.\-]*:", "", endpoint, count=1)
+    rest = rest.lstrip("/\\")
+    out.append(re.split(r"[/\\?#]", rest, maxsplit=1)[0])
+    return out
+
+
+def endpoint_credential_problem(endpoint: Optional[str]) -> Optional[str]:
+    """
+    Why *endpoint* carries credentials, or None if it does not.
+
+    Two forms are recognized: user info before the host
+    (``https://user:secret@host/v1``, also without a scheme) and a query
+    parameter named like a credential (``?api_key=…``, ``?sig=…``). The
+    answer never quotes the URL, its parameters or their values.
+    """
+    if not endpoint or not isinstance(endpoint, str):
+        return None
+    if any("@" in authority for authority in _authorities(endpoint)):
+        return "user info before the host, as in user:password@host"
+    query = endpoint.split("?", 1)[1].split("#", 1)[0] if "?" in endpoint else ""
+    for name, _ in parse_qsl(query, keep_blank_values=True):
+        norm = re.sub(r"[^a-z0-9]", "", name.lower())
+        if norm in _CREDENTIAL_PARAM_NAMES or any(p in norm for p in _CREDENTIAL_PARAM_PARTS):
+            return ("a query parameter named like a key, token, secret, signature "
+                    "or password")
+    return None
+
+
+def check_endpoint(endpoint: Optional[str]) -> None:
+    """
+    Refuse an endpoint that carries credentials.
+
+    A URL is written to HTTP client logs and recorded with a run's settings
+    (cache keys, checkpoint bindings, traces), so a key inside it would leak
+    there. The error names the problem and the fix, not the URL.
+
+    Raises:
+        ValueError: *endpoint* carries credentials.
+    """
+    problem = endpoint_credential_problem(endpoint)
+    if problem is not None:
+        raise ValueError(
+            f"The LLM endpoint contains credentials ({problem}). A URL is "
+            f"written to HTTP logs and recorded with the run's settings, so it "
+            f"must not hold a key. Remove the credentials from 'endpoint' (in "
+            f"backend_config or the --backend-config YAML) and supply the key "
+            f"with 'api_key_file' or the provider's environment variable (e.g. "
+            f"OPENAI_API_KEY). The endpoint is not repeated here because it "
+            f"holds the credential."
+        )
 
 
 def validate_config(cfg: LlmConfig) -> None:

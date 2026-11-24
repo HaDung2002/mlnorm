@@ -54,6 +54,80 @@ OPERATIONAL_KEYS = frozenset({
 })
 
 
+#: Keys that hold a credential. Removed wherever they appear in a recorded
+#: backend config, not only at the top level as :data:`OPERATIONAL_KEYS` are: a
+#: cascade nests whole backend configs in its stages, and a stage's key used to
+#: reach the checkpoint header. Changing a key does not change what a response
+#: means, so a resume across a key change stays compatible.
+CREDENTIAL_KEYS = frozenset({"api_key"})
+
+
+def _without_credentials(value: Any) -> Any:
+    """
+    *value* with every :data:`CREDENTIAL_KEYS` entry removed, at any depth.
+
+    Callers pass the JSON form (:func:`_jsonable`), so a tuple — a cascade
+    stage written ``("llm", {...})`` — has already become a list; tuples are
+    walked too, so nothing depends on that.
+    """
+    if isinstance(value, dict):
+        return {k: _without_credentials(v) for k, v in value.items()
+                if k not in CREDENTIAL_KEYS}
+    if isinstance(value, (list, tuple)):
+        return [_without_credentials(v) for v in value]
+    return value
+
+
+def _has_credentials(value: Any, *, keys: bool = True) -> bool:
+    """
+    Whether *value* holds a credential: a non-empty key under
+    :data:`CREDENTIAL_KEYS` (when *keys*), or an ``endpoint`` carrying
+    credentials — at any depth.
+    """
+    from mlnorm.backends.llm.config import endpoint_credential_problem
+
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if keys and k in CREDENTIAL_KEYS and v:
+                return True
+            if k == "endpoint" and endpoint_credential_problem(v) is not None:
+                return True
+            if _has_credentials(v, keys=keys):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        return any(_has_credentials(v, keys=keys) for v in value)
+    return False
+
+
+def _safe_binding(binding: Any) -> Any:
+    """
+    *binding* as it may be compared with a checkpoint or written into one.
+
+    Whoever built it: :func:`backend_identity` already leaves credentials out,
+    but a caller can pass its own ``checkpoint_identity``. Credential keys are
+    removed at any depth, as :func:`backend_identity` removes them. An
+    endpoint carrying credentials cannot be cleaned without changing what
+    identifies the route, so it is refused.
+
+    The binding is first put in the form it is written in (:func:`_jsonable`),
+    so what is checked is exactly what would reach the file: a tuple, or any
+    other value JSON serializes differently, is checked after conversion.
+
+    Raises:
+        CheckpointError: An endpoint in *binding* carries credentials.
+    """
+    binding = _jsonable(binding)
+    if _has_credentials(binding, keys=False):
+        raise CheckpointError(
+            "the checkpoint binding holds an endpoint that carries credentials "
+            "(user info or a key-like query parameter); it is neither written "
+            "to a checkpoint nor compared with one. Remove the credentials "
+            "from the endpoint and supply the key through api_key_file or the "
+            "provider's environment variable.")
+    return _without_credentials(binding)
+
+
 class CheckpointError(ValueError):
     """A checkpoint that cannot be used: incompatible, damaged or busy."""
 
@@ -177,6 +251,10 @@ def backend_identity(nz, config_snapshot: Optional[dict] = None, *,
                   if isinstance(content, dict) else content)
     else:
         config = None
+    # Credentials nested below the top level (a cascade stage's api_key) are
+    # kept out of the binding too; nothing else is removed, so the identity of
+    # a configuration without credentials is unchanged.
+    config = _without_credentials(_jsonable(config))
     identity: dict = {"backend": getattr(backend, "name", type(backend).__name__),
                       "config": config}
     effective = getattr(backend, "binding_identity", None)
@@ -284,8 +362,17 @@ def read_checkpoint(path: str, binding: dict, *, partial: bool = False) -> Commi
         raise CheckpointError(
             f"checkpoint {path}: format {header.get('format') if isinstance(header, dict) else None!r}, "
             f"expected {CHECKPOINT_FORMAT!r}")
-    current, transitions = _apply_transitions(header.get("binding"), _jsonable(binding))
+    current, transitions = _apply_transitions(header.get("binding"),
+                                              _jsonable(_safe_binding(binding)))
     changed = _differences(header.get("binding"), current, partial=partial)
+    if changed and _has_credentials(header.get("binding")):
+        raise CheckpointError(
+            f"checkpoint {path} recorded a credential in its configuration (an "
+            f"api_key, or credentials in an endpoint), as earlier mlnorm versions "
+            f"could; current runs keep credentials out of checkpoints, so it "
+            f"cannot be resumed. Start a fresh run with a new checkpoint and "
+            f"output path, and delete this checkpoint or restrict access to it: "
+            f"it holds the credential.")
     if changed and _predates_effective_identity(header.get("binding"), current):
         raise CheckpointError(
             f"checkpoint {path} does not record which checkpoint, revision and "
@@ -379,6 +466,8 @@ class CheckpointWriter:
 
     def __init__(self, path: str, binding: dict, *, prefix: Optional[CommittedPrefix] = None,
                  trace_ref: Optional[dict] = None):
+        # Checked before the file exists: a refused binding leaves nothing behind.
+        binding = _safe_binding(binding)
         self.path = path
         self._output = (binding or {}).get("output") or path   # named in validity errors
         self.session = uuid.uuid4().hex

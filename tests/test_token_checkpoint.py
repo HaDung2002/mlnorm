@@ -213,7 +213,8 @@ def test_damaged_committed_data_fails_before_any_inference(files, damage):
 
 
 @pytest.mark.parametrize("change", ["input-text", "input-record-added", "strip_punct", "batch_sentences",
-                                    "model", "allow_deletion", "output", "require_ids", "prompt"])
+                                    "model", "allow_deletion", "output", "require_ids", "prompt",
+                                    "endpoint"])
 def test_incompatible_resume_is_refused_before_inference(files, change, monkeypatch):
     failed_attempt(files)
     fake = Fake()
@@ -229,6 +230,8 @@ def test_incompatible_resume_is_refused_before_inference(files, change, monkeypa
         kw["batch_sentences"] = 3
     elif change in ("model", "allow_deletion"):
         nz = nz_with(fake, **({"model": "other-model"} if change == "model" else {"allow_deletion": True}))
+    elif change == "endpoint":                       # another server, same everything else
+        nz = nz_with(fake, endpoint="http://localhost:9998/v1")
     elif change == "output":
         files["out"] = files["tmp"] / "elsewhere.jsonl"
     else:
@@ -717,3 +720,209 @@ def test_deletion_and_expansion_still_commit(files):
     rows = [json.loads(l) for l in files["out"].read_text().splitlines()]
     assert [r["tokens"][2] for r in rows[:5]] == ["w0", "", "two words", "w3", "çá"]
     assert [r["sentence_idx"] for r in rows] == SIDS and all(len(r["tokens"]) == 4 for r in rows)
+
+
+# ---------------------------------------------------------------------------
+# Credentials stay out of checkpoints: a cascade stage's key, an endpoint
+# ---------------------------------------------------------------------------
+
+_KEYS = ["sk-test-FIRST-STAGE-KEY-NOT-TO-BE-RECORDED",
+         "sk-test-SECOND-STAGE-KEY-NOT-TO-BE-RECORDED"]
+
+
+def _cascade_cli(files, monkeypatch):
+    """normalize-tokens with a cascade whose LLM stage has an inline key."""
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    import mlnorm.backends.llm.backend as backend_module
+    made = []
+
+    def factory(*a, **k):
+        made.append(Fake(fail={SIDS[5]}) if not made else Fake())
+        return made[-1]
+    monkeypatch.setattr(backend_module, "make_provider", factory)
+
+    def config(name, key, model="gpt-x", endpoint=_ENDPOINT):
+        path = files["tmp"] / name
+        stage = {"name": "llm", "provider": "openai", "model": model, "endpoint": endpoint,
+                 "api_key": key, "context_window_tokens": 32768, "max_output_tokens": 8192,
+                 "cache": "none", "batch_sentences": 1}
+        path.write_text(json.dumps({"stages": [stage]}), encoding="utf-8")
+        return str(path)
+
+    def run_cli(cfg, checkpoint, resume=None, manifest=None):
+        argv = ["normalize-tokens", "--lang", "en", "--backend", "cascade",
+                "--backend-config", cfg, "--input", str(files["src"]),
+                "--output", str(files["out"]), "--require-ids", "--protect-tokens",
+                "--batch-sentences", "2", "--checkpoint", str(files["tmp"] / checkpoint)]
+        if resume:
+            argv += ["--resume-checkpoint", str(files["tmp"] / resume)]
+        if manifest:
+            argv += ["--manifest", str(files["tmp"] / manifest)]
+        return _cli(argv)
+    return made, config, run_cli
+
+
+def test_cli_cascade_stage_key_stays_out_and_resume_follows_the_config(
+        files, monkeypatch, capsys):
+    """
+    The stage's inline key is not recorded; a resume with another key restores
+    the committed prefix, while another model or endpoint in the stage is
+    refused before inference.
+    """
+    made, config, run_cli = _cascade_cli(files, monkeypatch)
+    t = files["tmp"]
+    assert run_cli(config("a.json", _KEYS[0]), "c1.jsonl", manifest="m1.json") == 1
+    assert len(read_checkpoint(str(t / "c1.jsonl"), {}, partial=True).records) == 4
+
+    for name, change in [("b.json", {"model": "other-model"}),
+                         ("e.json", {"endpoint": "http://localhost:9998/v1"})]:
+        capsys.readouterr()
+        assert run_cli(config(name, _KEYS[1], **change), "c2.jsonl", "c1.jsonl") == 1
+        err = capsys.readouterr().err
+        assert "incompatible" in err and "stages" in err, name
+        assert not (t / "c2.jsonl").exists()
+    assert all(not f.sids for f in made[1:])
+
+    assert run_cli(config("c.json", _KEYS[1]), "c3.jsonl", "c1.jsonl", manifest="m3.json") == 0
+    assert made[-1].sids == SIDS[4:]
+    assert [json.loads(l) for l in files["out"].read_text().splitlines()] == expected_rows()
+    assert json.loads((t / "m3.json").read_text())["totals"]["restored_records"] == 4
+    for name in ("c1.jsonl", "c3.jsonl", "m1.json", "m3.json"):
+        text = (t / name).read_text(encoding="utf-8")
+        assert not any(key in text for key in _KEYS), name
+
+
+def test_a_checkpoint_that_recorded_a_stage_key_is_refused_with_guidance(
+        files, monkeypatch, capsys):
+    """As earlier versions wrote it: the stage's api_key inside the binding."""
+    made, config, run_cli = _cascade_cli(files, monkeypatch)
+    t = files["tmp"]
+    cfg = config("a.json", _KEYS[0])
+    assert run_cli(cfg, "c1.jsonl") == 1
+    lines = (t / "c1.jsonl").read_bytes().split(b"\n")
+    header = json.loads(lines[0])
+    stage = header["binding"]["identity"]["backend"]["config"]["stages"][0]
+    assert "api_key" not in stage
+    stage["api_key"] = _KEYS[0]
+    old = t / "old.jsonl"
+    old.write_bytes(b"\n".join([json.dumps(header).encode()] + lines[1:]))
+    before = old.read_bytes()
+    capsys.readouterr()
+    assert run_cli(cfg, "c2.jsonl", "old.jsonl") == 1
+    err = capsys.readouterr().err
+    assert "recorded a credential" in err and "Start a fresh run" in err
+    assert _KEYS[0] not in err
+    assert old.read_bytes() == before and not (t / "c2.jsonl").exists()
+    assert all(not f.sids for f in made[1:])
+
+
+def test_a_checkpoint_that_recorded_an_endpoint_with_credentials_is_refused(files):
+    """An endpoint carrying a key can no longer be configured; its checkpoint is not resumed."""
+    from mlnorm.checkpoint import CheckpointError as Refused
+    failed_attempt(files)
+    lines = (files["tmp"] / "c1.jsonl").read_bytes().split(b"\n")
+    header = json.loads(lines[0])
+    assert header["binding"]["identity"]["config"]["endpoint"] == _ENDPOINT
+    header["binding"]["identity"]["config"]["endpoint"] = (
+        f"http://user:{_KEYS[0]}@localhost:9999/v1")
+    (files["tmp"] / "old.jsonl").write_bytes(b"\n".join([json.dumps(header).encode()] + lines[1:]))
+    fake = Fake()
+    with pytest.raises(Refused, match="recorded a credential") as exc:
+        run(files, fake, "c2.jsonl", "old.jsonl")
+    assert _KEYS[0] not in str(exc.value) and fake.sids == []
+
+
+def test_a_clean_configuration_keeps_its_identity():
+    """Only credentials are removed: a clean config's recorded identity is unchanged,
+    so checkpoints written before this change still resume."""
+    from mlnorm.checkpoint import backend_identity
+    stages = [{"name": "mfr", "min_confidence": 0.95},
+              {"name": "llm", "provider": "openai", "model": "gpt-x", "endpoint": _ENDPOINT,
+               "api_key_file": "/keys/openai", "context_window_tokens": 32768,
+               "max_output_tokens": 8192, "cache": "none", "batch_sentences": 1}]
+    nz = Normalizer(lang="en", backend="cascade", backend_config={"stages": stages})
+    content = {"stages": stages, "cache": "none"}
+    identity = backend_identity(nz, {"content": content})
+    assert identity["config"] == {"stages": stages}          # top-level cache dropped, as before
+    keyed = json.loads(json.dumps(content))
+    keyed["stages"][1]["api_key"] = _KEYS[0]
+    assert backend_identity(nz, {"content": keyed})["config"] == {"stages": stages}
+
+
+def _caller_identity(key=None, endpoint=_ENDPOINT):
+    """An identity a caller builds itself and passes as checkpoint_identity."""
+    stage = {"name": "llm", "model": "gpt-x", "endpoint": endpoint}
+    if key is not None:
+        stage["api_key"] = key
+    return {"backend": {"backend": "cascade", "config": {"stages": [stage]}}}
+
+
+def test_a_caller_identity_goes_through_the_same_filter(files):
+    """checkpoint_identity bypasses backend_identity(); the key still stays out."""
+    fake = Fake(fail={SIDS[5]})
+    with pytest.raises(Exception):
+        run(files, fake, "c1.jsonl", checkpoint_identity=_caller_identity(_KEYS[0]))
+    assert _KEYS[0] not in (files["tmp"] / "c1.jsonl").read_text(encoding="utf-8")
+    fake = Fake()                                    # another key: still compatible
+    run(files, fake, "c2.jsonl", "c1.jsonl", checkpoint_identity=_caller_identity(_KEYS[1]))
+    assert fake.sids == SIDS[4:]
+    assert _KEYS[1] not in (files["tmp"] / "c2.jsonl").read_text(encoding="utf-8")
+    with pytest.raises(CheckpointError, match="incompatible"):   # another model: not
+        other = _caller_identity()
+        other["backend"]["config"]["stages"][0]["model"] = "other-model"
+        run(files, Fake(), "c3.jsonl", "c1.jsonl", checkpoint_identity=other)
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["new-checkpoint", "resume"])
+def test_a_caller_identity_with_an_endpoint_carrying_credentials_is_refused(files, resume):
+    endpoint = f"http://user:{_KEYS[0]}@localhost:9999/v1"
+    if resume:
+        failed_attempt(files)                        # a clean checkpoint to resume
+    fake = Fake()
+    with pytest.raises(CheckpointError, match="carries credentials") as exc:
+        run(files, fake, "c2.jsonl", "c1.jsonl" if resume else None,
+            checkpoint_identity=_caller_identity(endpoint=endpoint))
+    assert _KEYS[0] not in str(exc.value) and "localhost:9999" not in str(exc.value)
+    assert fake.sids == [] and not (files["tmp"] / "c2.jsonl").exists()
+
+
+def _tuple_identity(key=None, endpoint=_ENDPOINT):
+    """A caller identity whose cascade stage uses the ``("llm", {...})`` form."""
+    cfg = {"model": "gpt-x", "endpoint": endpoint}
+    if key is not None:
+        cfg["api_key"] = key
+    return {"backend": {"backend": "cascade", "config": {"stages": [("llm", cfg)]}}}
+
+
+def test_a_tuple_stage_key_stays_out_when_creating_and_resuming(files):
+    """A tuple becomes a JSON array when written: it is filtered in that form."""
+    fake = Fake(fail={SIDS[5]})
+    with pytest.raises(Exception):
+        run(files, fake, "c1.jsonl", checkpoint_identity=_tuple_identity(_KEYS[0]))
+    assert _KEYS[0] not in (files["tmp"] / "c1.jsonl").read_text(encoding="utf-8")
+    fake = Fake()
+    run(files, fake, "c2.jsonl", "c1.jsonl", checkpoint_identity=_tuple_identity(_KEYS[1]))
+    assert fake.sids == SIDS[4:]
+    assert _KEYS[1] not in (files["tmp"] / "c2.jsonl").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["new-checkpoint", "resume"])
+def test_a_tuple_stage_endpoint_carrying_credentials_is_refused(files, resume):
+    endpoint = f"//user:{_KEYS[0]}@localhost:9999/v1"
+    if resume:
+        failed_attempt(files)
+    fake = Fake()
+    with pytest.raises(CheckpointError, match="carries credentials") as exc:
+        run(files, fake, "c2.jsonl", "c1.jsonl" if resume else None,
+            checkpoint_identity=_tuple_identity(endpoint=endpoint))
+    assert _KEYS[0] not in str(exc.value)
+    assert fake.sids == [] and not (files["tmp"] / "c2.jsonl").exists()
+
+
+def test_backend_identity_filters_a_tuple_stage():
+    from mlnorm.checkpoint import backend_identity
+    stage = {"provider": "openai", "model": "gpt-x", "endpoint": _ENDPOINT,
+             "context_window_tokens": 32768, "max_output_tokens": 8192, "cache": "none"}
+    nz = Normalizer(lang="en", backend="cascade", backend_config={"stages": [("llm", stage)]})
+    keyed = {"stages": [("llm", {**stage, "api_key": _KEYS[0]})]}
+    assert backend_identity(nz, {"content": keyed})["config"] == {"stages": [["llm", stage]]}

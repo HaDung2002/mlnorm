@@ -418,6 +418,37 @@ class TestCommandPreflight:
         assert "context_window_tokens" in capsys.readouterr().err
         assert not (tmp_path / "out").exists()
 
+    @pytest.mark.parametrize("command", ["normalize", "normalize-tokens", "normalize-dataset"])
+    def test_an_endpoint_carrying_credentials_is_refused_without_repeating_it(
+            self, tmp_path, capsys, command):
+        pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+        secret = "SECRET-VALUE-NOT-TO-BE-SHOWN"
+        cfg = self._llm_config(
+            tmp_path, provider="openai", model="m", context_window_tokens=4096,
+            max_output_tokens=512,
+            endpoint=f"https://user:{secret}@api.example.com/v1?key={secret}")
+        data = tmp_path / "in"
+        data.mkdir()
+        (data / "a.conllu").write_text("# text = u\n1\tu\t_\t_\t_\t_\t_\t_\t_\t_\n\n",
+                                       encoding="utf-8")
+        out = tmp_path / "out"
+        argv = ["mlnorm", command, "--lang", "en", "--backend", "llm", "--backend-config", cfg]
+        argv += {
+            "normalize": ["--input", str(tmp_path / "never-read.txt"), "--output", str(out)],
+            "normalize-tokens": ["--input", str(tmp_path / "never-read.jsonl"),
+                                 "--output", str(out), "--manifest", str(tmp_path / "m.json")],
+            "normalize-dataset": ["--input-dir", str(data), "--output-dir", str(out),
+                                  "--file-format", "conllu"],
+        }[command]
+        with patch.object(sys, "argv", argv):
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert "contains credentials" in err and "Traceback" not in err
+        assert secret not in err and "api.example.com" not in err
+        assert not out.exists() and not (tmp_path / "m.json").exists()
+
     def test_normalize_command_exits_cleanly(self, tmp_path, capsys):
         src = tmp_path / "in.txt"
         src.write_text("สวัสดี\n", encoding="utf-8")
