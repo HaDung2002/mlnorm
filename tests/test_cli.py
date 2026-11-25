@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import json
 import sys
 from unittest.mock import MagicMock, patch
 
@@ -508,6 +509,10 @@ class TestEvaluateArgs:
         args = _parse(["evaluate", "--gold", "g.norm", "--pred", "p.norm"])
         assert args.mode == "oracle"
 
+    def test_json_flag(self):
+        assert _parse(["evaluate", "--gold", "g.norm", "--pred", "p.norm"]).json is False
+        assert _parse(["evaluate", "--gold", "g.norm", "--pred", "p.norm", "--json"]).json is True
+
 
 # ---------------------------------------------------------------------------
 # Argument parsing — compare
@@ -521,6 +526,10 @@ class TestCompareArgs:
         ])
         assert len(args.pred) == 2
         assert "ufal:pred1.norm" in args.pred
+
+    def test_json_flag(self):
+        assert _parse(["compare", "--gold", "g.norm", "--pred", "p.norm"]).json is False
+        assert _parse(["compare", "--gold", "g.norm", "--pred", "p.norm", "--json"]).json is True
 
 
 # ---------------------------------------------------------------------------
@@ -1311,3 +1320,198 @@ class TestYamlDependencyForBackendConfig:
         assert len(pyyaml("yaml")) == 1
         for extra in ("llm", "llm-huggingface"):
             assert pyyaml(extra) == pyyaml("yaml"), extra
+
+
+
+# ---------------------------------------------------------------------------
+# evaluate --json: one machine-readable document, unrounded
+# ---------------------------------------------------------------------------
+
+def _write_norm(path, sentences):
+    """A .norm file from sentences of (raw, norm) pairs."""
+    path.write_text("".join("".join(f"{r}\t{n}\n" for r, n in sent) + "\n"
+                            for sent in sentences), encoding="utf-8")
+    return path
+
+
+# Three tokens need normalization; the prediction gets one: ERR is exactly 1/3,
+# which the text output rounds to 0.3333.
+_GOLD = [[("u", "you"), ("r", "are"), ("gr8", "great"), ("ok", "ok")]]
+_THIRD = [[("u", "you"), ("r", "r"), ("gr8", "gr8"), ("ok", "ok")]]
+
+
+def _strict_json(text):
+    """Parse one JSON document; NaN, Infinity or a second document is an error."""
+    def no_constant(name):
+        raise AssertionError(f"non-standard JSON constant {name}")
+    assert text.endswith("\n") and text.count("\n") == 1, repr(text)
+    return json.loads(text, parse_constant=no_constant)
+
+
+class TestEvaluateJson:
+    def _files(self, tmp_path, gold=_GOLD, pred=_THIRD):
+        return (_write_norm(tmp_path / "gold.norm", gold),
+                _write_norm(tmp_path / "pred.norm", pred))
+
+    def test_oracle_report_is_one_document_with_the_unrounded_metrics(self, tmp_path, capsys):
+        from mlnorm.evaluation import evaluate_oracle, load_norm_file
+        gold, pred = self._files(tmp_path)
+        cli.main(["evaluate", "--gold", str(gold), "--pred", str(pred),
+                  "--backend", "ufal", "--json"])
+        out = capsys.readouterr().out
+        report = _strict_json(out)
+        raw, gold_rows = load_norm_file(str(gold), load_outputs=True)
+        _, pred_rows = load_norm_file(str(pred), load_outputs=True)
+        expected = evaluate_oracle(raw, gold_rows, pred_rows).summary()
+        assert report == {"mode": "oracle",
+                          "results": [{"label": "ufal", "metrics": expected}]}
+        assert report["results"][0]["metrics"]["ERR"] == 1 / 3
+        assert "0.3333333333333333" in out
+
+    def test_label_defaults_to_pred(self, tmp_path, capsys):
+        gold, pred = self._files(tmp_path)
+        cli.main(["evaluate", "--gold", str(gold), "--pred", str(pred), "--json"])
+        assert _strict_json(capsys.readouterr().out)["results"][0]["label"] == "pred"
+
+    def test_buckets_go_into_the_result_not_onto_stdout_as_a_table(self, tmp_path, capsys):
+        gold, pred = self._files(tmp_path)
+        cli.main(["evaluate", "--gold", str(gold), "--pred", str(pred),
+                  "--json", "--buckets"])
+        out = capsys.readouterr().out
+        assert "Error Buckets" not in out
+        assert _strict_json(out)["results"][0]["buckets"] == {
+            "correct_copy": 1, "correct_normalization": 1, "over_normalization": 0,
+            "missed_normalization": 2, "wrong_normalization": 0}
+
+    def test_output_and_manifest_are_still_written(self, tmp_path, capsys):
+        gold, pred = self._files(tmp_path)
+        aligned, manifest = tmp_path / "out" / "aligned.txt", tmp_path / "m.json"
+        cli.main(["evaluate", "--gold", str(gold), "--pred", str(pred), "--json",
+                  "--output", str(aligned), "--manifest", str(manifest)])
+        captured = capsys.readouterr()
+        assert _strict_json(captured.out)["results"][0]["metrics"]["ERR"] == 1 / 3
+        lines = aligned.read_text(encoding="utf-8").splitlines()
+        assert [l.split(":")[0] for l in lines[:3]] == ["INPT", "GOLD", "PRED"]
+        assert json.loads(manifest.read_text(encoding="utf-8"))["backend_config"]["mode"] == "oracle"
+        assert "Run manifest saved to" in captured.err
+
+    def test_string_mode_keeps_its_own_metrics(self, tmp_path, capsys):
+        from mlnorm.evaluation import compute_string_metrics
+        gold, pred = self._files(
+            tmp_path, gold=[[("u", "you")], [("r", "are")], [("gr8", "great")]],
+            pred=[[("u", "you")], [("r", "r")], [("gr8", "gr8")]])
+        cli.main(["evaluate", "--gold", str(gold), "--pred", str(pred),
+                  "--mode", "string", "--json", "--buckets"])
+        report = _strict_json(capsys.readouterr().out)
+        expected = compute_string_metrics(["you", "are", "great"], ["you", "r", "gr8"]).summary()
+        assert report == {"mode": "string",
+                          "results": [{"label": "pred", "metrics": expected}]}
+        assert report["results"][0]["metrics"]["ExactMatch"] == 1 / 3
+
+    def test_an_undefined_err_is_null(self, tmp_path, capsys):
+        same = [[("ok", "ok"), ("fine", "fine")]]
+        gold, pred = self._files(tmp_path, gold=same, pred=same)
+        cli.main(["evaluate", "--gold", str(gold), "--pred", str(pred), "--json"])
+        out = capsys.readouterr().out
+        assert '"ERR": null' in out
+        assert _strict_json(out)["results"][0]["metrics"]["ERR"] is None
+
+    def test_text_output_is_unchanged_without_json(self, tmp_path, capsys):
+        from mlnorm.evaluation import evaluate_oracle, format_metrics, load_norm_file
+        gold, pred = self._files(tmp_path)
+        cli.main(["evaluate", "--gold", str(gold), "--pred", str(pred), "--backend", "ufal"])
+        raw, gold_rows = load_norm_file(str(gold), load_outputs=True)
+        _, pred_rows = load_norm_file(str(pred), load_outputs=True)
+        expected = format_metrics(evaluate_oracle(raw, gold_rows, pred_rows),
+                                  title="Oracle-Mode Token Metrics (ufal)")
+        out = capsys.readouterr().out
+        assert out == expected + "\n" and "ERR: 0.3333" in out
+
+    def test_bad_input_prints_no_report(self, tmp_path, capsys):
+        from mlnorm.evaluation import ShapeMismatchError
+        gold = _write_norm(tmp_path / "gold.norm", _GOLD)
+        other = _write_norm(tmp_path / "other.norm", [[("x", "x")]])
+        with pytest.raises(ShapeMismatchError):
+            cli.main(["evaluate", "--gold", str(gold), "--pred", str(other), "--json"])
+        assert capsys.readouterr().out == ""
+        masked = tmp_path / "masked.norm"
+        masked.write_text("u\t\nr\t\n\n", encoding="utf-8")
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["evaluate", "--gold", str(masked), "--pred", str(other), "--json"])
+        assert exc.value.code == 2 and capsys.readouterr().out == ""
+
+
+# ---------------------------------------------------------------------------
+# evaluate: a file it writes must not be another file of the same run
+# ---------------------------------------------------------------------------
+
+def _snapshot(root):
+    """Every entry under *root* with its content (None for a dangling link)."""
+    return {p.relative_to(root).as_posix(): (p.read_bytes() if p.exists() else None)
+            for p in sorted(root.rglob("*"))}
+
+
+class TestEvaluateOutputCollision:
+    @pytest.fixture
+    def files(self, tmp_path):
+        return {"gold": _write_norm(tmp_path / "gold.norm", _GOLD),
+                "pred": _write_norm(tmp_path / "pred.norm", _THIRD),
+                "same": tmp_path / "same.out"}
+
+    def _argv(self, files, written, mode, as_json):
+        paths = {"--output": None, "--manifest": None}
+        a, b = written
+        target = files["same"] if b in paths else files[b.lstrip("-")]
+        if b in paths and not target.exists():
+            target.write_text("SENTINEL\n", encoding="utf-8")
+        paths[a] = target
+        if b in paths:
+            paths[b] = target
+        argv = ["evaluate", "--gold", str(files["gold"]), "--pred", str(files["pred"]),
+                "--mode", mode]
+        for option, path in paths.items():
+            if path is not None:
+                argv += [option, str(path)]
+        return argv + (["--json"] if as_json else [])
+
+    @pytest.mark.parametrize("as_json", [True, False], ids=["json", "text"])
+    @pytest.mark.parametrize("written", [("--output", "--manifest"), ("--output", "--gold"),
+                                         ("--output", "--pred"), ("--manifest", "--gold"),
+                                         ("--manifest", "--pred")],
+                             ids=lambda w: f"{w[0][2:]}-{w[1][2:]}")
+    def test_an_overlap_is_refused_and_every_file_is_kept(
+            self, files, tmp_path, capsys, written, as_json):
+        argv = self._argv(files, written, "oracle", as_json)
+        before = _snapshot(tmp_path)
+        with pytest.raises(SystemExit) as exc:
+            cli.main(argv)
+        captured = capsys.readouterr()
+        assert exc.value.code == 2
+        assert f"{written[0]} and {written[1]} name the same file" in captured.err
+        assert captured.out == ""
+        assert _snapshot(tmp_path) == before
+
+    def test_a_hard_link_to_the_prediction_is_the_prediction(self, files, tmp_path, capsys):
+        link = tmp_path / "aligned.txt"
+        link.hardlink_to(files["pred"])
+        before = _snapshot(tmp_path)
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["evaluate", "--gold", str(files["gold"]), "--pred", str(files["pred"]),
+                      "--output", str(link), "--json"])
+        assert exc.value.code == 2
+        assert "--output and --pred name the same file" in capsys.readouterr().err
+        assert _snapshot(tmp_path) == before
+
+    def test_string_mode_writes_no_aligned_file_so_output_is_not_checked(
+            self, files, tmp_path, capsys):
+        """--output is not written in string mode; --manifest is, and is checked."""
+        gold_before = files["gold"].read_bytes()
+        cli.main(["evaluate", "--gold", str(files["gold"]), "--pred", str(files["pred"]),
+                  "--mode", "string", "--output", str(files["gold"]), "--json"])
+        assert _strict_json(capsys.readouterr().out)["mode"] == "string"
+        assert files["gold"].read_bytes() == gold_before
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["evaluate", "--gold", str(files["gold"]), "--pred", str(files["pred"]),
+                      "--mode", "string", "--manifest", str(files["gold"]), "--json"])
+        assert exc.value.code == 2 and files["gold"].read_bytes() == gold_before
+        assert "--manifest and --gold name the same file" in capsys.readouterr().err
