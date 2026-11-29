@@ -41,8 +41,10 @@ class Model:
                 # (text, complete) or (text, complete, score): an explicit
                 # score lets a test steer the real postprocessor to a beam
                 # other than beam 0 without changing its bias.
+                # text may be bytes, to produce invalid UTF-8 on purpose.
                 text, complete = candidate[0], candidate[1]
-                seq = [0] + [b + 3 for b in text.encode('utf-8')]
+                raw = text if isinstance(text, bytes) else text.encode('utf-8')
+                seq = [0] + [b + 3 for b in raw]
                 if complete:
                     seq.append(1)
                 sequences.append(seq[:length])
@@ -64,29 +66,37 @@ class Postprocessor:
 
 
 class Cleanup:
+    """Models the dictionary pass returning beam 1 (as CleanupRules reports it)."""
     def safety_clean(self, raw, output):
         return output
 
     def clean(self, raw, output, beams):
         return beams[1][0]
 
+    def clean_with_source(self, raw, output, beams):
+        return beams[1][0], beams[1][0]
+
 
 def run(model, *, texts=("raw",), ceiling=128, strict=True,
-        enhance=False, target_format="plain"):
+        enhance=False, target_format="plain", tokenizer=None,
+        generation_failures="fail", trace=None, postprocessor=None, cleanup=None):
     registry = SimpleNamespace(
         device="cpu", remap_input_ids=lambda ids, model: ids,
         target_format=lambda model: target_format,
     )
-    engine = InferenceEngine(registry, decoder_retry_max_length=ceiling)
+    engine = InferenceEngine(registry, decoder_retry_max_length=ceiling,
+                             generation_failures=generation_failures)
+    if trace is not None:
+        engine.trace_sink = trace.append
     inputs = [ModelInput(
         input_str=str(i), sentence_id=7, word_id=19+i,
         raw_token=Token(text=t, kind=TokenKind.WORD, start=0, end=len(t),
                         space_after=True),
     ) for i, t in enumerate(texts)]
     profile = replace(get_profile("de"), beams=2)
-    result = engine._run_batch(inputs, model, Tokenizer(), profile,
-                               Postprocessor(), Cleanup(), enhance=enhance,
-                               strict=strict)
+    result = engine._run_batch(inputs, model, tokenizer or Tokenizer(), profile,
+                               postprocessor or Postprocessor(), cleanup or Cleanup(),
+                               enhance=enhance, strict=strict)
     assert profile.decoder_max_length == 32  # No mutation of shared profiles.
     return result
 
@@ -147,9 +157,20 @@ def test_retry_disabled_preserves_original_strict_failure():
     assert model.calls == [(32, [0])]
 
 
-def test_lenient_mode_keeps_explicit_legacy_behaviour():
+def test_lenient_mode_retries_and_never_returns_a_prefix():
+    """strict=False used to return the 31-byte prefix; it now gets the same
+    retries as a strict run."""
     model = Model(lambda target, length: [("x" * 60, True), ("other", True)])
-    assert run(model, strict=False)[0].output == "x" * 31
+    prediction = run(model, strict=False)[0]
+    assert prediction.output == "x" * 60 and prediction.failure is None
+    assert model.calls == [(32, [0]), (64, [0])]
+
+
+def test_lenient_mode_marks_an_unfinished_beam_after_retries():
+    model = Model(lambda target, length: [("x" * 60, True), ("other", True)])
+    prediction = run(model, strict=False, ceiling=None)[0]
+    assert (prediction.output, prediction.source, prediction.failure) == (
+        "raw", "fallback", "incomplete_generation")
     assert model.calls == [(32, [0])]
 
 
@@ -230,20 +251,24 @@ from mlnorm.postprocessor import CleanupRules, get_postprocessor  # noqa: E402
 
 
 def run_real(model, texts, *, ceiling=512, enhance=False, strict=True,
-             postprocessor=None, cleanup=None, target_format="plain"):
+             postprocessor=None, cleanup=None, target_format="plain",
+             tokenizer=None, generation_failures="fail", trace=None, beams=2):
     registry = SimpleNamespace(
         device="cpu", remap_input_ids=lambda ids, model: ids,
         target_format=lambda model: target_format,
     )
-    engine = InferenceEngine(registry, decoder_retry_max_length=ceiling)
+    engine = InferenceEngine(registry, decoder_retry_max_length=ceiling,
+                             generation_failures=generation_failures)
+    if trace is not None:
+        engine.trace_sink = trace.append
     inputs = [ModelInput(
         input_str=str(i), sentence_id=3, word_id=40 + i,
         raw_token=Token(text=t, kind=TokenKind.WORD, start=0, end=len(t),
                         space_after=True),
     ) for i, t in enumerate(texts)]
-    profile = replace(get_profile("vi"), beams=2)
+    profile = replace(get_profile("vi"), beams=beams)
     result = engine._run_batch(
-        inputs, model, Tokenizer(), profile,
+        inputs, model, tokenizer or Tokenizer(), profile,
         postprocessor or get_postprocessor(profile.postprocess, profile.bias),
         cleanup or CleanupRules("vi"), enhance=enhance, strict=strict,
     )
@@ -407,3 +432,275 @@ def test_lenient_mode_is_unchanged_for_passthrough():
     [prediction] = run_real(model, ["..."], strict=False)
     assert prediction.output == "..."
     assert model.calls == [(32, [0])]
+
+
+# ---------------------------------------------------------------------------
+# Generation failures: invalid UTF-8, unfinished beams, generation_failures.
+#
+# Validity is read from the generated IDs. The tokenizer below decodes like
+# ByT5 in Transformers 5.9.0 — invalid bytes dropped — which is what made an
+# output with a dangling partial character look valid (`ko`, job 192198).
+# ---------------------------------------------------------------------------
+
+from mlnorm.backends.ufal.inference import UfalGenerationFailure  # noqa: E402
+
+KO_PARTIAL = ("ㅋ" * 3).encode() + b"\xe3\x85"   # EOS right after 2 of 3 bytes
+
+
+class IgnoringTokenizer(Tokenizer):
+    def decode(self, ids, **kwargs):
+        return bytes(int(i) - 3 for i in ids if 3 <= int(i) <= 258).decode(
+            "utf-8", errors="ignore")
+
+
+def test_invalid_utf8_after_eos_fails_without_retry():
+    model = Model(lambda target, length: [(KO_PARTIAL, True), ("other", True)])
+    with pytest.raises(UfalGenerationFailure, match="not valid UTF-8") as err:
+        run(model, tokenizer=IgnoringTokenizer())
+    assert err.value.kind == "invalid_utf8"
+    assert model.calls == [(32, [0])], "EOS already came: more budget cannot fix the bytes"
+
+
+def test_record_mode_marks_invalid_utf8_and_keeps_neighbours():
+    def candidates(target, length):
+        return [(KO_PARTIAL, True) if target == 1 else ("ok", True), ("other", True)]
+    model = Model(candidates)
+    results = run(model, texts=("first", "ㅋㅋㅋ", "last"), tokenizer=IgnoringTokenizer(),
+                  generation_failures="record")
+    assert [p.output for p in results] == ["ok", "ㅋㅋㅋ", "ok"]
+    assert [p.failure for p in results] == [None, "invalid_utf8", None]
+    assert [p.source for p in results] == ["model", "fallback", "model"]
+    assert [p.word_id for p in results] == [19, 20, 21]
+    assert model.calls == [(32, [0, 1, 2])]
+
+
+def test_record_mode_retries_before_recording_an_unfinished_beam():
+    model = Model(lambda target, length: [("x" * length, False), ("other", True)])
+    [prediction] = run(model, ceiling=64, generation_failures="record")
+    assert (prediction.output, prediction.failure) == ("raw", "incomplete_generation")
+    assert model.calls == [(32, [0]), (64, [0])]
+
+
+def test_record_mode_keeps_other_contract_errors():
+    model = Model(lambda target, length: [("wrong format", True), ("other", True)])
+    with pytest.raises(BackendContractError, match="content with no sentinel span") as err:
+        run(model, target_format="span", generation_failures="record")
+    assert not isinstance(err.value, UfalGenerationFailure)
+
+
+def test_record_mode_keeps_structural_generation_errors():
+    class Short(Model):
+        def generate(self, **kwargs):
+            result = super().generate(**kwargs)
+            result.sequences = result.sequences[:-1]
+            return result
+    model = Short(lambda target, length: [("ok", True), ("other", True)])
+    with pytest.raises(BackendContractError, match="sequence"):
+        run(model, generation_failures="record")
+
+
+def test_lenient_mode_marks_invalid_utf8():
+    model = Model(lambda target, length: [(KO_PARTIAL, True), ("other", True)])
+    [prediction] = run(model, tokenizer=IgnoringTokenizer(), strict=False)
+    assert (prediction.output, prediction.source, prediction.failure) == (
+        "raw", "fallback", "invalid_utf8")
+
+
+@pytest.mark.parametrize("invalid", ["maybe", "", True, None, 1])
+def test_invalid_generation_failures_rejected_before_loading(invalid):
+    with pytest.raises(ValueError, match="generation_failures"):
+        UfalBackend(generation_failures=invalid)
+    with pytest.raises(ValueError, match="generation_failures"):
+        InferenceEngine(SimpleNamespace(), generation_failures=invalid)
+
+
+# --- which beam is checked ---------------------------------------------------
+
+@pytest.mark.parametrize("mode", ["fail", "record"])
+def test_collision_with_a_valid_beam_does_not_hide_invalid_bytes(mode):
+    """`ko` at 192/384: beam 0 (EOS, invalid bytes) decodes to the same string
+    as beam 1 (EOS, valid) once the tokenizer drops the dangling bytes. The
+    postprocessor chose beam 0, and beam 0 is what is checked — the collision
+    is recorded, not treated as ambiguous, and beam 1 is never substituted."""
+    model = Model(lambda target, length: [
+        (KO_PARTIAL, True, -0.1), ("ㅋ" * 3, True, -0.2)])
+    trace = []
+    if mode == "fail":
+        with pytest.raises(UfalGenerationFailure) as err:
+            run_real(model, ["ㅋㅋ"], tokenizer=IgnoringTokenizer(), trace=trace)
+        assert err.value.kind == "invalid_utf8"
+    else:
+        [prediction] = run_real(model, ["ㅋㅋ"], tokenizer=IgnoringTokenizer(),
+                                trace=trace, generation_failures="record")
+        assert (prediction.output, prediction.failure) == ("ㅋㅋ", "invalid_utf8")
+    [attempt] = trace
+    assert (attempt["source_beam"], attempt["selection"]) == (0, "postprocessor_index")
+    assert attempt["decision"] == "invalid_utf8" and attempt["final"] is True
+    assert attempt["same_text_beams"] == [
+        {"index": 1, "complete": True, "utf8_valid": True, "format_problem": False}]
+
+
+def test_truncated_beam_equal_to_a_finished_one_is_still_unfinished():
+    """`ja` at 96: the chosen beam stops without EOS where another beam ends
+    with EOS, so both decode to the same string. The chosen one is unfinished."""
+    model = Model(lambda target, length: [("鍵山", False, -0.1), ("鍵山", True, -0.2)])
+    trace = []
+    [prediction] = run_real(model, ["雛"], ceiling=64, trace=trace,
+                            generation_failures="record")
+    assert (prediction.output, prediction.failure) == ("雛", "incomplete_generation")
+    assert [(a["decoder_max_length"], a["decision"], a["final"]) for a in trace] == [
+        (32, "retry", False), (64, "incomplete_generation", True)]
+    assert all(a["same_text_beams"][0]["complete"] for a in trace)
+
+
+@pytest.mark.parametrize("mode", ["fail", "record"])
+def test_enhance_choosing_a_string_shared_by_beams_in_different_states_stops(mode):
+    """Cleanup returns a string two beams decode to — one finished, one not.
+    Which of them produced the output cannot be told, so the call fails, in
+    record mode too; no beam is picked because it would pass."""
+    class PicksShared:
+        def clean(self, raw, output, beams):
+            return "ab"
+
+        def safety_clean(self, raw, output):
+            return output
+
+    model = Model(lambda target, length: [
+        ("zz", True, -0.1), ("ab", True, -0.2), ("ab", False, -0.3)])
+    with pytest.raises(BackendContractError, match="cannot tell which beam") as err:
+        run_real(model, ["xy"], enhance=True, cleanup=PicksShared(), beams=3,
+                 generation_failures=mode)
+    assert not isinstance(err.value, UfalGenerationFailure)
+
+
+def test_postprocessor_without_index_and_a_mixed_collision_stops():
+    model = Model(lambda target, length: [("ab", False), ("ab", True)])
+    with pytest.raises(BackendContractError, match="cannot tell which beam"):
+        run(model, generation_failures="record")
+
+
+def test_postprocessor_index_must_name_its_output():
+    class Lying(Postprocessor):
+        def select_index(self, raw, beams):
+            return 1
+
+    model = Model(lambda target, length: [("ok", True), ("other", True)])
+    with pytest.raises(BackendContractError, match="names beam 1"):
+        run(model, postprocessor=Lying())
+
+
+def test_safety_rule_rewrite_is_checked_against_the_beam_that_fed_it():
+    """Without enhance, a safety rule only rewrites the chosen beam's string.
+    That beam is checked even when the new string equals a finished beam."""
+    class RewritesToOther:
+        def safety_clean(self, raw, output):
+            return "other"
+
+        def clean(self, raw, output, beams):
+            return output
+
+    model = Model(lambda target, length: [("x" * length, False, -0.1), ("other", True, -0.2)])
+    with pytest.raises(UfalGenerationFailure, match="decoder_max_length=64"):
+        run(model, ceiling=64, cleanup=RewritesToOther(),
+            postprocessor=get_postprocessor("alnum", 1.0))
+    assert model.calls == [(32, [0]), (64, [0])]
+
+
+# --- trace ---------------------------------------------------------------------
+
+def test_trace_records_every_attempt_and_marks_the_last():
+    model = Model(lambda target, length: [("x" * 40, length > 32), ("other", True)])
+    trace = []
+    [prediction] = run(model, trace=trace)
+    assert prediction.output == "x" * 40
+    assert [(a["decoder_max_length"], a["decision"], a["final"]) for a in trace] == [
+        (32, "retry", False), (64, "accepted", True)]
+    last = trace[-1]
+    assert (last["sentence"], last["token"], last["raw"]) == (7, 19, "raw")
+    assert last["ids"][0] == 0 and last["ids"][last["eos_index"]] == 1
+    assert last["complete"] is True and last["utf8_valid"] is True
+
+
+def test_trace_records_passthrough_without_a_beam():
+    trace = []
+    run_real(Model(degenerate("...")), ["..."], trace=trace)
+    assert trace == [{"sentence": 3, "token": 40, "raw": "...", "decoder_max_length": 32,
+                      "decision": "passthrough", "final": True}]
+
+
+# --- backend -----------------------------------------------------------------
+
+def test_backend_forwards_generation_failures_to_engine_and_provenance():
+    backend = UfalBackend(device="cpu", generation_failures="record")
+    backend._ensure_engine()  # Constructs objects only; loads no checkpoint.
+    assert backend._engine.generation_failures == "record"
+    assert backend.slot_status_enabled is True
+    assert UfalBackend().slot_status_enabled is False
+    assert backend.configuration_identity("de")["generation_failures"] == "record"
+    backend._registry = SimpleNamespace(
+        model_path_for_lang=lambda lang: "checkpoint",
+        loaded_models=lambda: {"checkpoint": {"target_format": "plain"}},
+    )
+    info = backend.describe_source("de")
+    assert info["generation_failures"] == "record"
+    assert info["decode_validation_policy"] == "selected_beam_utf8_ids_v1"
+
+
+def test_reassemble_turns_a_recorded_failure_into_a_marked_fallback():
+    from mlnorm.backends.ufal.inference import WordPrediction
+
+    token = Token(text="ㅋㅋ", kind=TokenKind.WORD, start=0, end=2, space_after=True)
+    wp = WordPrediction(sentence_id=0, word_id=0, raw_token_text="ㅋㅋ", output="ㅋㅋ",
+                        score=0.0, all_beams=[("ㅋㅋ", -0.1)], source="fallback",
+                        failure="invalid_utf8")
+    [[prediction]] = UfalBackend._reassemble([[token]], [wp], return_candidates=True)
+    assert prediction.output == "ㅋㅋ"
+    assert prediction.generation_failure == "invalid_utf8"
+    assert [c.source for c in prediction.candidates] == ["fallback"]
+    assert prediction.copy_score is None
+
+
+# ---------------------------------------------------------------------------
+# Review 28/11: under enhance, a safety rule on the selected beam can produce a
+# string another beam holds. The guard checks the beam that fed the rule.
+# ---------------------------------------------------------------------------
+
+def _punctuation_rule_case(**kwargs):
+    """The postprocessor picks the unfinished "!!!" (higher score); the
+    punctuation-only rule turns it into RAW "gud", which beam 1 also holds,
+    finished. Looking the result up by its string would check beam 1."""
+    model = Model(lambda target, length: [("!!!", False, -0.1), ("gud", True, -0.2)])
+    return model, run(model, texts=("gud",), enhance=True, cleanup=CleanupRules("de"),
+                      postprocessor=get_postprocessor("alnum", 1.0), **kwargs)
+
+
+def test_enhance_safety_rewrite_is_checked_on_the_beam_that_fed_it():
+    with pytest.raises(UfalGenerationFailure, match="did not finish") as err:
+        _punctuation_rule_case()
+    assert err.value.kind == "incomplete_generation"
+
+
+def test_enhance_safety_rewrite_in_record_mode_is_a_marked_fallback():
+    trace = []
+    model, [prediction] = _punctuation_rule_case(generation_failures="record", trace=trace)
+    assert (prediction.output, prediction.source, prediction.failure) == (
+        "gud", "fallback", "incomplete_generation")
+    assert [(t["decision"], t["source_beam"], t["selection"]) for t in trace] == [
+        ("retry", 0, "postprocessor_index"), ("retry", 0, "postprocessor_index"),
+        ("incomplete_generation", 0, "postprocessor_index")]
+    assert [length for length, _ in model.calls] == [32, 64, 128]
+
+
+def test_cleanup_rules_report_the_dictionary_choice():
+    class Dict:
+        def is_known(self, word):
+            return word == "good"
+
+        def rerank(self, raw, beams):
+            return sorted(beams, key=lambda b: b[0] != "good")
+
+    rules = CleanupRules("en", dict_validator=Dict())
+    beams = [("gud", -0.1), ("good", -0.2)]
+    assert rules.clean_with_source("gudd", "gud", beams) == ("good", "good")
+    assert rules.clean_with_source("gudd", "good", beams) == ("good", None)
+    assert rules.clean("gudd", "gud", beams) == "good"

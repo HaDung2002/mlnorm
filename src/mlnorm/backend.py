@@ -119,6 +119,13 @@ class PredictOptions:
             backend in token mode reads it; the Normalizer refuses any other
             backend before inference instead of running it untraced. It never
             changes what is predicted.
+        slot_status: The caller keeps a per-slot status next to the
+            predictions (``Normalizer.normalize_tokens(slot_status=[...])``,
+            which the token-file runner and ``normalize-tokens`` use). A
+            backend that records a generation failure in place of raising
+            (UFAL ``generation_failures="record"``) refuses a strict call
+            without it: the marked fallback would reach an output that has no
+            place for the mark, and be read as a prediction.
     """
     bias: Optional[float] = None
     return_candidates: bool = False
@@ -128,6 +135,7 @@ class PredictOptions:
     strict: bool = True
     slot_sources: Optional[tuple[SlotSource, ...]] = None
     trace: Optional[Any] = None
+    slot_status: bool = False
 
     def for_sentences(self, indices: Sequence[int]) -> "PredictOptions":
         """Options for a call on ``[sentences[i] for i in indices]``."""

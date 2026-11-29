@@ -115,6 +115,27 @@ def _add_normalize_tokens_args(parser: argparse.ArgumentParser) -> None:
                              "(header) and events.jsonl (one JSON event per "
                              "line): read them directly, or with "
                              "mlnorm.llm_trace.load_trace().")
+    parser.add_argument("--ufal-trace", type=str, default=None,
+                        help="UFAL backend, single-file mode: write every "
+                             "decision on a model-generated slot to this NEW "
+                             "JSONL file — the slot, the decoder budget, the "
+                             "selected beam's IDs, its EOS position and UTF-8 "
+                             "status, and the decision (accepted, retry, "
+                             "invalid_utf8, incomplete_generation, ...), one "
+                             "line per attempt. Off by default; changes no "
+                             "output. The trace holds corpus text and model "
+                             "output.")
+    parser.add_argument("--ufal-trace-previous", action="append", default=None,
+                        metavar="TRACE",
+                        help="With --ufal-trace and --resume-checkpoint: an "
+                             "earlier --ufal-trace of an attempt that committed "
+                             "records to the checkpoint (repeat for several "
+                             "attempts). Each restored slot is written to the "
+                             "new trace as 'restored', linked to its final "
+                             "attempt in the earlier trace and checked against "
+                             "its restored status. A slot whose trace is not "
+                             "given stays unlinked, and the trace summary "
+                             "reports replay_complete=false.")
     parser.add_argument("--checkpoint", type=str, default=None,
                         help="Single-file mode: append every finished batch's "
                              "final tokens to this NEW checkpoint file, bound "
@@ -450,6 +471,46 @@ def _run_normalize_tokens(args: argparse.Namespace) -> None:
                   f"of this run", file=sys.stderr)
             sys.exit(2)
 
+    ufal_trace_path = getattr(args, "ufal_trace", None)
+    if ufal_trace_path:
+        problem = None
+        if not has_file:
+            problem = "--ufal-trace needs --input/--output (single-file mode)"
+        elif args.backend != "ufal":
+            problem = "--ufal-trace is for --backend ufal"
+        elif os.path.lexists(ufal_trace_path):
+            problem = f"--ufal-trace {ufal_trace_path} already exists; use a new path"
+        else:
+            for other in (args.input, args.output, getattr(args, "manifest", None),
+                          checkpoint, resume_checkpoint):
+                if other and os.path.realpath(other) == os.path.realpath(ufal_trace_path):
+                    problem = (f"--ufal-trace {ufal_trace_path} resolves onto another "
+                               f"file of this run")
+                    break
+        if problem:
+            print(f"error: {problem}", file=sys.stderr)
+            sys.exit(2)
+    previous_traces = getattr(args, "ufal_trace_previous", None) or []
+    if previous_traces:
+        problem = None
+        if not (ufal_trace_path and resume_checkpoint):
+            problem = "--ufal-trace-previous needs --ufal-trace and --resume-checkpoint"
+        else:
+            written = [args.output, getattr(args, "manifest", None), checkpoint,
+                       ufal_trace_path]
+            for previous in previous_traces:
+                if not os.path.isfile(previous):
+                    problem = f"--ufal-trace-previous {previous}: no such file"
+                elif any(o and os.path.realpath(o) == os.path.realpath(previous)
+                         for o in written):
+                    problem = (f"--ufal-trace-previous {previous} resolves onto a file "
+                               f"this run writes")
+                if problem:
+                    break
+        if problem:
+            print(f"error: {problem}", file=sys.stderr)
+            sys.exit(2)
+
     # Before anything is built or written: the manifest must not land on data.
     _check_manifest_path(args)
 
@@ -533,6 +594,7 @@ def _run_normalize_tokens(args: argparse.Namespace) -> None:
     # Tracing is set up — and refused — before any inference: a run that was
     # asked for a trace must not run without one.
     trace = _open_llm_trace(args, nz) if getattr(args, "llm_trace_dir", None) else None
+    ufal_trace = _open_ufal_trace(args, nz) if ufal_trace_path else None
 
     runner_kwargs = dict(
         lang=args.lang,
@@ -562,6 +624,14 @@ def _run_normalize_tokens(args: argparse.Namespace) -> None:
                     "enhance", "merge_repair", "model_path") if hasattr(args, name)},
                 "token_abstention": _token_abstention(nz),
             })
+    if ufal_trace is not None:
+        writer, linker = ufal_trace
+        if checkpoint:
+            # Each commit names the trace that holds its attempts.
+            runner_kwargs["checkpoint_trace_ref"] = {"ufal_trace": {
+                "path": os.path.abspath(writer.path), "trace_id": writer.trace_id}}
+        if resume_checkpoint:
+            runner_kwargs["on_restored"] = _restored_to_trace(writer, linker, args.lang)
 
     reports: list[FileReport] = []
     total = 0
@@ -599,6 +669,7 @@ def _run_normalize_tokens(args: argparse.Namespace) -> None:
         trace_info = _finish_llm_trace(trace, "interrupted", exc)
         _safe_write_manifest(
             args, nz, reports, ok=False, reason=reason, trace_info=trace_info,
+            ufal_trace=_finish_ufal_trace(ufal_trace, nz),
         )
         raise
 
@@ -616,8 +687,17 @@ def _run_normalize_tokens(args: argparse.Namespace) -> None:
     if trace_info is not None and trace_info["status"] == "finalize_failed" and failure is None:
         failure = f"LlmTraceError: {trace_info['error']}"
 
+    ufal_trace_info = _finish_ufal_trace(ufal_trace, nz)
+    if ufal_trace_info is not None and "error" in ufal_trace_info and failure is None:
+        # A run asked for a trace must not report success without one.
+        failure = f"UfalTraceError: {ufal_trace_info['error']}"
     _safe_write_manifest(args, nz, reports, ok=failure is None, reason=failure,
-                         trace_info=trace_info)
+                         trace_info=trace_info, ufal_trace=ufal_trace_info)
+    if (failure is None and ufal_trace_info is not None
+            and ufal_trace_info.get("replay_complete") is False):
+        print(f"warning: --ufal-trace: {ufal_trace_info['restored_slots'] - ufal_trace_info['restored_slots_linked']} "
+              f"restored slot(s) are not linked to an earlier trace "
+              f"(replay_complete=false); see the trace summary", file=sys.stderr)
 
     if failure is not None:
         print(f"error: {failure}", file=sys.stderr)
@@ -641,9 +721,114 @@ _raised_outside_mlnorm = raised_outside_mlnorm
 _failure_text = failure_text
 
 
+def _open_ufal_trace(args, nz):
+    """
+    Open the --ufal-trace file, attach it to the UFAL backend, and link the
+    earlier traces of a resumed run (``--ufal-trace-previous``).
+
+    Returns ``(writer, linker)``; *linker* is None unless the run resumes.
+    Anything wrong with an earlier trace — unreadable, another format, other
+    settings, or a trace the checkpoint never names — stops here, before any
+    inference (exit 2).
+    """
+    from mlnorm.backends.ufal.generation_policy import DECODE_VALIDATION_POLICY
+    from mlnorm.backends.ufal.trace import (
+        TraceLinker, UfalTraceError, UfalTraceWriter, read_trace,
+    )
+    from mlnorm.checkpoint import CheckpointError, file_sha256, read_checkpoint
+
+    backend = nz._ensure_backend()
+    config = _manifest_backend_config(getattr(args, "backend_config", None))
+    settings = {
+        "input_sha256": file_sha256(args.input),
+        "lang": args.lang,
+        # By content: a config with a comment has no file checksum.
+        "backend_config_content_sha256": (
+            None if not config or "content" not in config else hashlib.sha256(
+                json.dumps(config["content"], sort_keys=True, ensure_ascii=False,
+                           separators=(",", ":")).encode("utf-8")).hexdigest()),
+        "decode_validation_policy": DECODE_VALIDATION_POLICY,
+        "generation_failures": getattr(backend, "_generation_failures", None),
+        "decoder_retry_max_length": getattr(backend, "_decoder_retry_max_length", None),
+    }
+    resume = getattr(args, "resume_checkpoint", None)
+    linker = None
+    if resume:
+        try:
+            previous = [read_trace(p, allow_partial_tail=True)
+                        for p in (getattr(args, "ufal_trace_previous", None) or [])]
+            linker = TraceLinker(previous, settings)
+            # Every earlier trace given must be one the checkpoint names. The
+            # runner verifies the checkpoint itself before restoring anything.
+            named = set() if not previous else {
+                ((c.get("trace") or {}).get("ufal_trace") or {}).get("trace_id")
+                for c in read_checkpoint(resume, {}, partial=True).commits
+                if isinstance(c.get("trace"), dict)
+                and isinstance(c["trace"].get("ufal_trace"), dict)
+            }
+            for trace_id, trace in linker.traces.items():
+                if trace_id not in named:
+                    raise UfalTraceError(
+                        f"{trace.path}: trace {trace_id} committed nothing to "
+                        f"--resume-checkpoint {resume}")
+        except (UfalTraceError, CheckpointError) as exc:
+            print(f"error: --ufal-trace-previous: {exc}", file=sys.stderr)
+            sys.exit(2)
+    header = {
+        "input": os.path.abspath(args.input),
+        "output": os.path.abspath(args.output),
+        **settings,
+        "backend_config": config,
+        "checkpoint": (os.path.abspath(args.checkpoint)
+                       if getattr(args, "checkpoint", None) else None),
+        "resume_checkpoint": os.path.abspath(resume) if resume else None,
+        "previous_traces": linker.references() if linker is not None else [],
+    }
+    try:
+        writer = UfalTraceWriter(args.ufal_trace, header)
+    except UfalTraceError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(2)
+    backend.set_trace(writer)
+    return writer, linker
+
+
+def _restored_to_trace(writer, linker, lang):
+    """The runner's on_restored hook: one ``restored`` line per restored slot."""
+    def on_restored(record, tokens, slot_status, commit):
+        values = slot_status["values"] if slot_status is not None else None
+        for slot, (raw, token) in enumerate(zip(record["tokens"], tokens)):
+            status = values[slot] if values is not None else None
+            writer.restored({
+                "lang": lang, "sentence_idx": record["sentence_idx"], "slot": slot,
+                "raw": raw, "token": token, "status": status,
+                **linker.link(record["sentence_idx"], slot, status, commit),
+            })
+    return on_restored
+
+
+def _finish_ufal_trace(ufal_trace, nz) -> Optional[dict]:
+    """Close the --ufal-trace file; what the manifest records about it."""
+    if ufal_trace is None:
+        return None
+    writer, linker = ufal_trace
+    backend = getattr(nz, "_backend", None)
+    if backend is not None and hasattr(backend, "set_trace"):
+        backend.set_trace(None)
+    info = {"path": os.path.abspath(writer.path), "trace_id": writer.trace_id}
+    try:
+        summary = writer.close(
+            {"previous_traces": linker.references() if linker is not None else []})
+        from mlnorm.checkpoint import file_sha256
+        return {**info, **summary, "sha256": file_sha256(writer.path)}
+    except OSError as exc:
+        return {**info, "attempts": writer.attempts,
+                "error": f"{type(exc).__name__}: {exc}"}
+
+
 def _safe_write_manifest(
     args, nz, reports, *, ok: bool, reason: Optional[str] = None,
-    trace_info: Optional[dict] = None,
+    trace_info: Optional[dict] = None, ufal_trace: Optional[dict] = None,
 ) -> None:
     """
     Write the manifest, never raising.
@@ -653,7 +838,7 @@ def _safe_write_manifest(
     """
     try:
         _write_manifest(args, nz, reports, ok=ok, reason=reason,
-                        trace_info=trace_info)
+                        trace_info=trace_info, ufal_trace=ufal_trace)
     except Exception as exc:                                  # noqa: BLE001
         print(f"warning: could not write manifest: "
               f"{type(exc).__name__}: {exc}", file=sys.stderr)
@@ -661,7 +846,7 @@ def _safe_write_manifest(
 
 def _write_manifest(
     args, nz, reports, *, ok: bool, reason: Optional[str] = None,
-    trace_info: Optional[dict] = None,
+    trace_info: Optional[dict] = None, ufal_trace: Optional[dict] = None,
 ) -> None:
     """
     Write the run manifest, if one was requested.
@@ -716,6 +901,16 @@ def _write_manifest(
     resolved["backend_config"] = _manifest_backend_config(
         getattr(args, "backend_config", None)
     )
+    # Recorded generation failures (UFAL, generation_failures="record") are
+    # written as a per-slot status in each output record; a scorer must read
+    # it. None when the run writes no status.
+    backend = getattr(nz, "_backend", None)
+    if getattr(backend, "slot_status_enabled", False) is True:
+        from mlnorm.models import SLOT_STATUS_FIELD, SLOT_STATUS_VERSION
+        resolved["slot_status"] = {"field": SLOT_STATUS_FIELD,
+                                   "version": SLOT_STATUS_VERSION}
+    else:
+        resolved["slot_status"] = None
 
     manifest = {
         "ok": ok,
@@ -750,6 +945,8 @@ def _write_manifest(
     manifest["dictionary"] = manifest["resources"]
     if trace_info is not None:
         manifest["llm_trace"] = trace_info
+    if ufal_trace is not None:
+        manifest["ufal_trace"] = ufal_trace
     if reason:
         manifest["reason"] = reason
 

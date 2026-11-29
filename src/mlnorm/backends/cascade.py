@@ -237,6 +237,18 @@ class CascadeBackend(Backend):
                 backend = make_backend(name, **cfg)
                 is_last = idx == n_stages - 1
 
+                # A stage that records generation failures (UFAL
+                # generation_failures="record") hands back RAW fallbacks that
+                # only a per-slot status marks; a cascade writes none, so its
+                # output would carry them as predictions.
+                if getattr(backend, "slot_status_enabled", False) is True:
+                    raise ValueError(
+                        f"Cascade stage {idx} ({name!r}) sets "
+                        f"generation_failures='record'. A cascade writes no "
+                        f"per-slot status, so a recorded failure would be read "
+                        f"as a prediction; use the default 'fail' in a cascade."
+                    )
+
                 # Validate: token-granularity required for cascade routing
                 if backend.capabilities.granularity != "token":
                     raise ValueError(
@@ -485,10 +497,15 @@ class CascadeBackend(Backend):
                     if results[si][ti] is not None:
                         continue  # already frozen by earlier stage
 
+                    # A generation failure (strict=False: a marked RAW
+                    # fallback) is not a prediction, whatever its score says:
+                    # a later stage gets the token. The last stage keeps the
+                    # mark below.
+                    failed = getattr(pred, "generation_failure", None) is not None
                     accepted = (
                         is_last
-                        or min_conf is None
-                        or pred.score >= min_conf
+                        or (not failed and (min_conf is None
+                                            or pred.score >= min_conf))
                     )
                     if accepted:
                         if own_abstention is not None:
@@ -509,6 +526,8 @@ class CascadeBackend(Backend):
                                 callable(stage_policy)
                                 and stage_policy(backend, pred) is True
                             ),
+                            generation_failure=getattr(
+                                pred, "generation_failure", None),
                         )
 
         # Safety net: fill any remaining None slots with copy fallback

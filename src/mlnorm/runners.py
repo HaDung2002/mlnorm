@@ -28,6 +28,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterator, Optional
 
+from mlnorm.models import (
+    GENERATION_FAILURES,
+    SLOT_STATUS_FIELD,
+    SLOT_STATUS_OK,
+    SLOT_STATUS_VERSION,
+)
+
 if TYPE_CHECKING:
     from mlnorm.normalizer import Normalizer
 
@@ -480,6 +487,60 @@ def _file_id(path: str) -> Optional[tuple[int, int]]:
     return (st.st_dev, st.st_ino)
 
 
+def _slot_status_enabled(nz) -> bool:
+    """Whether this run writes a per-slot status (UFAL, generation_failures=record).
+
+    Only asks a backend that exists already, or the UFAL backend (whose
+    construction loads nothing): no other backend is built earlier than it
+    used to be.
+    """
+    backend = getattr(nz, "_backend", None)
+    if backend is None and getattr(nz, "_backend_name", None) == "ufal":
+        backend = nz._ensure_backend()
+    return getattr(backend, "slot_status_enabled", False) is True
+
+
+def _slot_status_value(values: list) -> dict:
+    return {"version": SLOT_STATUS_VERSION, "values": list(values)}
+
+
+def _set_slot_status(payload: dict, value: Optional[dict]) -> None:
+    """Put this run's per-slot status on an output record, or none at all.
+
+    An input record may carry a status from an earlier run; it never passes
+    through, because it would describe predictions this run did not make.
+    """
+    if value is None:
+        payload.pop(SLOT_STATUS_FIELD, None)
+    else:
+        payload[SLOT_STATUS_FIELD] = value
+
+
+def _check_batch_status(batch: list[dict], statuses: list, path: str,
+                        normalized: Optional[list] = None) -> None:
+    """One status per slot of every record, each ``ok`` or a known failure;
+    with *normalized*, every failed slot holds its RAW token (the marked
+    fallback), so the status and the tokens describe the same result."""
+    allowed = {SLOT_STATUS_OK, *GENERATION_FAILURES}
+    if len(statuses) != len(batch):
+        raise ValueError(
+            f"{path}: {len(statuses)} slot-status list(s) for {len(batch)} record(s)")
+    for i, (record, values) in enumerate(zip(batch, statuses)):
+        if len(values) != len(record["tokens"]) or not set(values) <= allowed:
+            raise ValueError(
+                f"{path}: sentence_idx {record['sentence_idx']}: slot status "
+                f"{values!r} does not match its {len(record['tokens'])} slot(s)")
+        if normalized is None:
+            continue
+        for slot, (value, raw, out) in enumerate(
+                zip(values, record["tokens"], normalized[i])):
+            if value != SLOT_STATUS_OK and out != raw:
+                raise ValueError(
+                    f"{path}: sentence_idx {record['sentence_idx']} slot {slot}: "
+                    f"status {value} but the output token is {out!r}, not the RAW "
+                    f"token {raw!r}")
+
+
 def _check_batch_output(
     batch: list[dict], normalized, path: str,
 ) -> None:
@@ -559,6 +620,8 @@ def normalize_tokens_file(
     checkpoint: Optional[str] = None,
     resume_checkpoint: Optional[str] = None,
     checkpoint_identity: Optional[dict] = None,
+    on_restored=None,
+    checkpoint_trace_ref: Optional[dict] = None,
 ) -> int:
     """
     Normalize a single JSONL file of pre-tokenized sentences.
@@ -609,6 +672,20 @@ def normalize_tokens_file(
             processing continues at the first uncommitted input record.
         checkpoint_identity: Backend/normalizer settings that must match on
             resume (default: :func:`mlnorm.checkpoint.api_identity`).
+        on_restored: Called as ``on_restored(record, tokens, slot_status,
+            commit)`` for each record restored from *resume_checkpoint*, in
+            order, after it was checked and before it is written: the input
+            record, the restored output tokens, the restored per-slot status
+            (``{"version", "values"}``, or ``None`` when the run writes none),
+            and the checkpoint commit that holds it (its ``session`` and
+            ``trace`` reference: the attempt that inferred the record). The
+            CLI uses it to link restored slots in ``--ufal-trace``. An
+            exception stops the run before anything is published.
+        checkpoint_trace_ref: A reference stored with each commit of
+            *checkpoint* (``--ufal-trace``: the trace file and its id), so a
+            later resume can tell which trace holds the attempts behind each
+            committed record. The LLM trace job, when there is one, takes its
+            place.
 
     Returns:
         Number of records written.
@@ -652,6 +729,10 @@ def normalize_tokens_file(
         )
         batch_sentences = sys.maxsize
         batch_tokens = sys.maxsize
+
+    # Recorded generation failures are written next to the tokens, one status
+    # per slot, so a scorer can tell a marked fallback from a prediction.
+    status_on = _slot_status_enabled(nz)
 
     prefix = None
     binding = None
@@ -726,7 +807,7 @@ def normalize_tokens_file(
             from mlnorm.checkpoint import CheckpointWriter, record_sha256
             writer = CheckpointWriter(
                 checkpoint, binding, prefix=prefix,
-                trace_ref=None if job is None else {
+                trace_ref=checkpoint_trace_ref if job is None else {
                     "dir": os.path.abspath(trace.directory), "run_id": trace.run_id,
                     "job_id": job.job_id})
             rep.checkpoint.update(committed_records=writer.records, commits=writer.commits,
@@ -757,6 +838,12 @@ def normalize_tokens_file(
                 # Bound to the exact input position and record, not to the
                 # largest sentence_idx: IDs may be non-contiguous.
                 restored = 0
+                # Generation failures carried over by restored records: the
+                # backend counters only see this run's inference.
+                restored_failures: dict[str, int] = {}
+                # The commit that holds each restored record (commits count
+                # records cumulatively and are copied verbatim on resume).
+                commit_ends = [(c.get("records"), c) for c in prefix.commits]
                 for saved, record in zip(prefix.records, itertools.islice(records, len(prefix.records))):
                     if (saved["sid"] != record["sentence_idx"]
                             or saved["record_sha256"] != record_sha256(record)
@@ -766,11 +853,41 @@ def normalize_tokens_file(
                             f"(sentence_idx {saved['sid']}) does not match input record "
                             f"{restored} (sentence_idx {record['sentence_idx']}).")
                     raw_tokens, norm_tokens = record["tokens"], saved["tokens"]
+                    saved_status = saved.get(SLOT_STATUS_FIELD)
+                    if status_on != (saved_status is not None):
+                        raise CheckpointError(
+                            f"checkpoint {resume_checkpoint}: record {saved['n']} "
+                            f"(sentence_idx {saved['sid']}) "
+                            f"{'has no' if status_on else 'carries a'} per-slot "
+                            f"status, but this run {'writes' if status_on else 'does not write'} "
+                            f"one (generation_failures). Resume with the same settings.")
+                    if saved_status is not None:
+                        # A failed slot holds its RAW token as the marked
+                        # fallback; anything else means status and tokens
+                        # describe different results.
+                        for slot, (value, raw_t, norm_t) in enumerate(
+                                zip(saved_status["values"], raw_tokens, norm_tokens)):
+                            if value != SLOT_STATUS_OK and norm_t != raw_t:
+                                raise CheckpointError(
+                                    f"checkpoint {resume_checkpoint}: record {saved['n']} "
+                                    f"(sentence_idx {saved['sid']}) slot {slot}: status "
+                                    f"{value} but the token is {norm_t!r}, not the RAW "
+                                    f"token {raw_t!r}.")
+                            if value != SLOT_STATUS_OK:
+                                restored_failures[value] = restored_failures.get(value, 0) + 1
+                    if on_restored is not None:
+                        holder = next((c for end, c in commit_ends
+                                       if isinstance(end, int) and end > saved["n"]), None)
+                        on_restored(record, list(norm_tokens), saved_status,
+                                    None if holder is None else {
+                                        "session": holder.get("session"),
+                                        "trace": holder.get("trace")})
                     rep.tokens += len(raw_tokens)
                     rep.changed_tokens += sum(1 for a, b in zip(raw_tokens, norm_tokens) if a != b)
                     rep.empty_outputs += sum(1 for t in norm_tokens if t == "")
                     payload = dict(record)
                     payload["tokens"] = norm_tokens
+                    _set_slot_status(payload, saved_status)
                     out.write(json.dumps(payload, ensure_ascii=False) + "\n")
                     restored += 1
                 if restored != len(prefix.records):
@@ -778,6 +895,8 @@ def normalize_tokens_file(
                         f"checkpoint {resume_checkpoint} holds {len(prefix.records)} "
                         f"record(s), but the input has only {restored}.")
                 written = rep.restored_records = restored
+                if status_on:
+                    rep.checkpoint["restored_generation_failures"] = restored_failures
             for batch in _batches(
                 records, max_sentences=batch_sentences, max_tokens=batch_tokens,
             ):
@@ -790,6 +909,9 @@ def normalize_tokens_file(
                 # addresses slots (LLM token mode) names them by
                 # (sentence_idx, slot), not by position in this batch.
                 extra = {} if scope is None else {"trace": scope}
+                statuses: Optional[list] = [] if status_on else None
+                if statuses is not None:
+                    extra["slot_status"] = statuses
                 normalized, _ = nz.normalize_tokens(
                     sentences, lang=lang,
                     strip_punct=strip_punct,
@@ -803,11 +925,14 @@ def normalize_tokens_file(
                 # Check before writing: once a line is out, a short or
                 # mistyped result is already in the output file.
                 _check_batch_output(batch, normalized, input_path)
+                if statuses is not None:
+                    _check_batch_status(batch, statuses, input_path, normalized)
                 _take_request_counts(nz, rep)
                 if writer is not None:
                     # Committed only once the batch passed the contract check.
                     marker = writer.commit(
-                        [(written + i, r["sentence_idx"], digests[i], list(t))
+                        [(written + i, r["sentence_idx"], digests[i], list(t),
+                          _slot_status_value(statuses[i]) if statuses is not None else None)
                          for i, (r, t) in enumerate(zip(batch, normalized))],
                         trace_batch=None if scope is None else scope.batch_id)
                     rep.checkpoint.update(committed_records=writer.records,
@@ -819,7 +944,7 @@ def normalize_tokens_file(
                 for key, value in _take_backend_counters(nz).items():
                     rep.backend_counters[key] = (
                         rep.backend_counters.get(key, 0) + value)
-                for record, norm_tokens in zip(batch, normalized):
+                for i, (record, norm_tokens) in enumerate(zip(batch, normalized)):
                     raw_tokens = record["tokens"]
                     rep.tokens += len(raw_tokens)
                     rep.changed_tokens += sum(
@@ -828,6 +953,9 @@ def normalize_tokens_file(
                     rep.empty_outputs += sum(1 for t in norm_tokens if t == "")
                     payload = dict(record)
                     payload["tokens"] = norm_tokens
+                    _set_slot_status(
+                        payload,
+                        _slot_status_value(statuses[i]) if statuses is not None else None)
                     out.write(json.dumps(payload, ensure_ascii=False) + "\n")
                     written += 1
                     if scope is not None:

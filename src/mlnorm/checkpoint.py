@@ -42,9 +42,28 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from mlnorm.models import (
+    GENERATION_FAILURES,
+    SLOT_STATUS_FIELD,
+    SLOT_STATUS_OK,
+    SLOT_STATUS_VERSION,
+)
 from mlnorm.output_validity import check_output_tokens, nul_slot
 
 CHECKPOINT_FORMAT = "mlnorm-token-checkpoint/1"
+
+#: Keys of a committed record. A run that records generation failures adds
+#: ``slot_status`` (see :func:`_valid_slot_status`).
+_RECORD_KEYS = frozenset({"n", "sid", "record_sha256", "tokens"})
+
+
+def _valid_slot_status(value, n_slots: int) -> bool:
+    """``{"version": SLOT_STATUS_VERSION, "values": [...]}``, one known value per slot."""
+    allowed = {SLOT_STATUS_OK, *GENERATION_FAILURES}
+    return (isinstance(value, dict) and set(value) == {"version", "values"}
+            and type(value["version"]) is int and value["version"] == SLOT_STATUS_VERSION
+            and isinstance(value["values"], list) and len(value["values"]) == n_slots
+            and all(isinstance(v, str) and v in allowed for v in value["values"]))
 
 #: Backend settings that do not change what a response means: credentials,
 #: where the cache lives, and transport/parallelism knobs. Everything else in
@@ -560,9 +579,12 @@ def read_checkpoint(path: str, binding: dict, *, partial: bool = False) -> Commi
             item = json.loads(line)
         except (json.JSONDecodeError, UnicodeDecodeError):
             item = None
-        is_record = (isinstance(item, dict) and set(item) == {"n", "sid", "record_sha256", "tokens"}
+        is_record = (isinstance(item, dict)
+                     and set(item) in (_RECORD_KEYS, _RECORD_KEYS | {SLOT_STATUS_FIELD})
                      and isinstance(item["n"], int) and isinstance(item["tokens"], list)
-                     and all(isinstance(t, str) for t in item["tokens"]))
+                     and all(isinstance(t, str) for t in item["tokens"])
+                     and (SLOT_STATUS_FIELD not in item
+                          or _valid_slot_status(item[SLOT_STATUS_FIELD], len(item["tokens"]))))
         is_commit = isinstance(item, dict) and "commit" in item
         if is_record:
             if item["n"] != len(committed) + len(pending):
@@ -683,18 +705,29 @@ class CheckpointWriter:
         Persist one batch: its records first (fsynced), then its commit line.
 
         *rows* are ``(position, sentence_idx, record_sha256, tokens)`` in input
-        order, continuing from the last committed position.
+        order, continuing from the last committed position, optionally with a
+        fifth item: the record's per-slot status (``{"version", "values"}``)
+        when the run writes one, else ``None``.
         """
         # Checked for the whole batch before any of it is written: an invalid
         # token is never committed (and the caller then publishes nothing).
-        for _, sid, _, tokens in rows:
+        for row in rows:
+            sid, tokens = row[1], row[3]
             check_output_tokens(tokens, path=self._output, sentence_idx=sid)
+            status = row[4] if len(row) > 4 else None
+            if status is not None and not _valid_slot_status(status, len(tokens)):
+                raise CheckpointError(
+                    f"checkpoint {self.path}: sentence_idx {sid}: invalid slot status")
         lines = []
-        for n, sid, digest, tokens in rows:
+        for row in rows:
+            n, sid, digest, tokens = row[:4]
+            status = row[4] if len(row) > 4 else None
             if n != self.records + len(lines):
                 raise CheckpointError(f"checkpoint {self.path}: position {n} out of order")
-            lines.append(json.dumps({"n": n, "sid": sid, "record_sha256": digest,
-                                     "tokens": list(tokens)}, ensure_ascii=False).encode("utf-8"))
+            record = {"n": n, "sid": sid, "record_sha256": digest, "tokens": list(tokens)}
+            if status is not None:
+                record[SLOT_STATUS_FIELD] = status
+            lines.append(json.dumps(record, ensure_ascii=False).encode("utf-8"))
         if not lines:
             return {}
         self._write(lines)

@@ -11,12 +11,17 @@ import logging
 import os
 from collections import OrderedDict
 from dataclasses import dataclass, replace
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 from transformers import AutoTokenizer, T5ForConditionalGeneration
 
 from mlnorm.backend import BackendContractError
+from mlnorm.models import (
+    FALLBACK_SOURCE,
+    GENERATION_FAILURE_INCOMPLETE,
+    GENERATION_FAILURE_INVALID_UTF8,
+)
 from mlnorm.backends.ufal.conventions import (
     ResolvedCheckpoint,
     UfalConventionError,
@@ -26,6 +31,11 @@ from mlnorm.backends.ufal.conventions import (
     resolve_tokenizer_fallback,
     validate_compatibility_map,
     validate_override_flag,
+)
+from mlnorm.backends.ufal.generation_policy import (  # noqa: F401 (re-exported)
+    DECODE_VALIDATION_POLICY,
+    GENERATION_FAILURE_POLICIES,
+    validate_generation_failures,
 )
 from mlnorm.backends.ufal.input_construction import ModelInput, batch_inputs, sort_by_length
 from mlnorm.postprocessor import CleanupRules, DictValidator, get_postprocessor, load_dict_validator
@@ -114,6 +124,11 @@ class WordPrediction:
     score: float
     all_beams: list[tuple[str, float]]
     source: str = "model"
+    #: Set only for a recorded generation failure (``generation_failures:
+    #: record``, or ``strict=False``): ``"invalid_utf8"`` or
+    #: ``"incomplete_generation"``. ``output`` is then the RAW token and
+    #: ``source`` is ``"fallback"`` — a marker, not a prediction.
+    failure: Optional[str] = None
 
 
 @dataclass
@@ -216,6 +231,61 @@ class DecodedOutput:
     #: the checkpoint emitted a plain-text target. Reporting it as ``""``
     #: would delete a word the model actually produced.
     content_without_span: bool = False
+    #: The content bytes, read from the IDs (3..258 -> bytes 0..255), are
+    #: valid UTF-8. Judged on the IDs, never on ``text``: ByT5's decode drops
+    #: invalid bytes (``errors="ignore"``), so ``text`` can look valid when
+    #: the bytes were not. Independent of ``complete``: a sequence can end
+    #: with EOS and still stop in the middle of a character.
+    utf8_valid: bool = True
+    #: Why the bytes are not valid UTF-8 (reason and byte offset), if not.
+    utf8_error: Optional[str] = None
+    #: ``(position, id)`` of IDs a plain target cannot hold: UNK, sentinels or
+    #: padding before EOS, and anything but padding/EOS after it. A format
+    #: problem, not a generation failure; never silently dropped.
+    unexpected_ids: tuple = ()
+    #: The generated IDs (decoder start included) and the position of the
+    #: first EOS, for the trace.
+    ids: tuple = ()
+    eos_index: Optional[int] = None
+
+    @property
+    def format_problem(self) -> bool:
+        """The output cannot be read under the configured target format."""
+        return self.content_without_span or bool(self.unexpected_ids)
+
+
+_BYTE_ID_MIN, _BYTE_ID_MAX = 3, 258   # ByT5: IDs 3..258 are bytes 0..255
+_PAD_ID, _EOS_ID = 0, 1
+
+
+def _utf8_status(byte_ids) -> tuple[bool, Optional[str]]:
+    """Whether the byte IDs form valid UTF-8, and why not."""
+    data = bytes(i - _BYTE_ID_MIN for i in byte_ids)
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return False, f"{exc.reason} at byte {exc.start} of {len(data)}"
+    return True, None
+
+
+class UfalGenerationFailure(BackendContractError):
+    """
+    The selected candidate is not a usable prediction: its bytes are not
+    valid UTF-8, or it never finished within the decoder budget once every
+    configured retry was spent.
+
+    The only failures ``generation_failures: record`` may record instead of
+    raising. Every other contract error keeps its own type and stops a strict
+    run.
+    """
+
+    def __init__(self, message: str, *, kind: str, sentence_id: int,
+                 word_id: int, decoder_max_length: int):
+        super().__init__(message)
+        self.kind = kind
+        self.sentence_id = sentence_id
+        self.word_id = word_id
+        self.decoder_max_length = decoder_max_length
 
 
 
@@ -885,11 +955,19 @@ class InferenceEngine:
         batch_size: int = 32,
         max_encoded_length: Optional[int] = None,
         decoder_retry_max_length: Optional[int] = None,
+        generation_failures: str = "fail",
     ):
         if decoder_retry_max_length is not None and (
             type(decoder_retry_max_length) is not int or decoder_retry_max_length < 2
         ):
             raise ValueError("decoder_retry_max_length must be an integer >= 2 or None")
+        # "fail": an invalid or unfinished selected candidate stops a strict
+        # run. "record": it becomes a marked fallback and the run continues.
+        # Under strict=False it is always a marked fallback.
+        self.generation_failures = validate_generation_failures(generation_failures)
+        # Called with one dict per decision on a model-generated slot (every
+        # retry included) when set; the backend maps the ids to the caller's.
+        self.trace_sink: Optional[Callable[[dict], None]] = None
         self.registry = registry
         self.batch_size = batch_size
         # Declared ceiling on encoded input length. None keeps the
@@ -995,8 +1073,10 @@ class InferenceEngine:
         saw_span_start = False
         saw_span_end = False
         saw_eos = False
+        ids = tuple(int(i) for i in output_ids.tolist())
+        eos_index = next((p for p, i in enumerate(ids) if i == _EOS_ID), None)
 
-        for tok_id in output_ids.tolist():
+        for tok_id in ids:
             if tok_id >= SENTINEL_MIN:
                 if saw_span_start:
                     saw_span_end = True
@@ -1018,12 +1098,17 @@ class InferenceEngine:
             text = tokenizer.decode(
                 content_ids, skip_special_tokens=False,
             ).strip() if content_ids else ""
+            utf8_valid, utf8_error = _utf8_status(content_ids)
             return DecodedOutput(
                 text=text,
                 complete=saw_span_end or saw_eos,
                 saw_span_start=True,
                 saw_span_end=saw_span_end,
                 saw_eos=saw_eos,
+                utf8_valid=utf8_valid,
+                utf8_error=utf8_error,
+                ids=ids,
+                eos_index=eos_index,
             )
 
         # No span opened. Two very different cases live here, and collapsing
@@ -1032,6 +1117,7 @@ class InferenceEngine:
         #   - content, no span -> the checkpoint emits plain text, and this
         #                         reader is the wrong one for it
         if stray_ids:
+            utf8_valid, utf8_error = _utf8_status(stray_ids)
             return DecodedOutput(
                 text=tokenizer.decode(
                     stray_ids, skip_special_tokens=False,
@@ -1041,6 +1127,10 @@ class InferenceEngine:
                 saw_span_end=False,
                 saw_eos=saw_eos,
                 content_without_span=True,
+                utf8_valid=utf8_valid,
+                utf8_error=utf8_error,
+                ids=ids,
+                eos_index=eos_index,
             )
 
         return DecodedOutput(
@@ -1049,6 +1139,8 @@ class InferenceEngine:
             saw_span_start=False,
             saw_span_end=False,
             saw_eos=saw_eos,
+            ids=ids,
+            eos_index=eos_index,
         )
 
     @staticmethod
@@ -1059,9 +1151,38 @@ class InferenceEngine:
         Used for checkpoints whose training targets are the bare normalized
         word. An EOS-only sequence decodes to ``""``: a complete prediction of
         the empty string, not a failure.
+
+        ``text`` is still the tokenizer's decode, so beam selection sees the
+        same strings as before. Whether those strings can be trusted is read
+        from the IDs: the payload is the byte IDs between the decoder-start
+        ID and the first EOS, checked as strict UTF-8. Padding is expected
+        only as a trailing run (after EOS, or after an unfinished sequence
+        shorter than the batch). Any other ID before EOS — UNK, a sentinel,
+        padding followed by content — and anything but padding/EOS after it
+        is recorded in ``unexpected_ids``: the tokenizer's decode would drop
+        it silently and turn a malformed output into a valid-looking one.
         """
-        ids = output_ids.tolist()
-        saw_eos = 1 in ids
+        ids = tuple(int(i) for i in output_ids.tolist())
+        start = 1 if ids and ids[0] == _PAD_ID else 0      # decoder start
+        end = len(ids)
+        while end > start and ids[end - 1] == _PAD_ID:      # trailing padding
+            end -= 1
+        payload: list[int] = []
+        unexpected: list[tuple[int, int]] = []
+        eos_index: Optional[int] = None
+        for pos in range(start, end):
+            tok = ids[pos]
+            if eos_index is None:
+                if tok == _EOS_ID:
+                    eos_index = pos
+                elif _BYTE_ID_MIN <= tok <= _BYTE_ID_MAX:
+                    payload.append(tok)
+                else:
+                    unexpected.append((pos, tok))
+            elif tok not in (_PAD_ID, _EOS_ID):
+                unexpected.append((pos, tok))
+        saw_eos = eos_index is not None
+        utf8_valid, utf8_error = _utf8_status(payload)
         text = tokenizer.decode(output_ids, skip_special_tokens=True).strip()
         return DecodedOutput(
             text=text,
@@ -1069,6 +1190,11 @@ class InferenceEngine:
             saw_span_start=False,
             saw_span_end=False,
             saw_eos=saw_eos,
+            utf8_valid=utf8_valid,
+            utf8_error=utf8_error,
+            unexpected_ids=tuple(unexpected),
+            ids=ids,
+            eos_index=eos_index,
         )
 
     @staticmethod
@@ -1097,9 +1223,17 @@ class InferenceEngine:
         Refuse a selected candidate that the decoder could not read as a
         finished prediction.
 
+        Checked in this order: a format problem (content outside a span, or
+        IDs a plain target cannot hold), then an unfinished candidate, then
+        bytes that are not valid UTF-8. A candidate cut short usually also
+        stops in the middle of a character; it is reported as unfinished.
+
         Raises:
-            BackendContractError: If the chosen beam was cut short, or if it
-                carries content the configured target format cannot express.
+            UfalGenerationFailure: The chosen beam was cut short
+                (``incomplete_generation``), or its bytes are not valid UTF-8
+                (``invalid_utf8``).
+            BackendContractError: The chosen beam carries content the
+                configured target format cannot express.
         """
         where = (
             f"(sentence={model_input.sentence_id}, "
@@ -1115,12 +1249,150 @@ class InferenceEngine:
                 f"an empty prediction. Declare target_format='plain' for this "
                 f"checkpoint in compatibility_map."
             )
-        if not decoded.complete:
+        if decoded.unexpected_ids:
+            position, token_id = decoded.unexpected_ids[0]
             raise BackendContractError(
+                f"ufal: the selected beam for {where} holds {len(decoded.unexpected_ids)} "
+                f"ID(s) a {target_format!r} target cannot hold, first ID {token_id} "
+                f"at position {position} (UNK, a sentinel, or padding inside the "
+                f"sequence; or content after EOS). Decoding would drop them and "
+                f"report a malformed output as a prediction."
+            )
+        if not decoded.complete:
+            raise UfalGenerationFailure(
                 f"ufal: the selected beam for {where} did not finish within "
                 f"decoder_max_length={profile.decoder_max_length}. A truncated "
-                f"decode is a prefix, not a normalization."
+                f"decode is a prefix, not a normalization.",
+                kind=GENERATION_FAILURE_INCOMPLETE,
+                sentence_id=model_input.sentence_id, word_id=model_input.word_id,
+                decoder_max_length=profile.decoder_max_length,
             )
+        if not decoded.utf8_valid:
+            raise UfalGenerationFailure(
+                f"ufal: the selected beam for {where} ended (EOS) but its bytes "
+                f"are not valid UTF-8 ({decoded.utf8_error}), at "
+                f"decoder_max_length={profile.decoder_max_length}. The "
+                f"tokenizer's decode would drop the invalid bytes and return a "
+                f"different string than the model produced.",
+                kind=GENERATION_FAILURE_INVALID_UTF8,
+                sentence_id=model_input.sentence_id, word_id=model_input.word_id,
+                decoder_max_length=profile.decoder_max_length,
+            )
+
+    @staticmethod
+    def _postprocessor_index(postprocessor, raw_text, beam_pairs, output,
+                             model_input: ModelInput) -> Optional[int]:
+        """
+        The index of the beam the postprocessor returned, or ``None``.
+
+        ``None`` when the postprocessor cannot say (no ``select_index``) or
+        when it used no beam (a passthrough). An index whose beam does not
+        hold the string the postprocessor returned is a contract error: the
+        two would then name different candidates.
+        """
+        select = getattr(postprocessor, "select_index", None)
+        if not callable(select):
+            return None
+        index = select(raw_text, beam_pairs)
+        if index is None:
+            return None
+        if not (isinstance(index, int) and 0 <= index < len(beam_pairs)
+                and beam_pairs[index][0] == output):
+            raise BackendContractError(
+                f"ufal: the postprocessor returned {output!r} for "
+                f"(sentence={model_input.sentence_id}, token={model_input.word_id}) "
+                f"but names beam {index!r} as its choice; the selected beam "
+                f"cannot be identified."
+            )
+        return index
+
+    @staticmethod
+    def _source_beam(selected_index, dict_choice, cleanup_source_known, output,
+                     pre_cleanup, word_preds, word_decoded,
+                     model_input: ModelInput) -> tuple[int, str]:
+        """
+        The beam the returned output rests on, and how it was identified.
+
+        - The dictionary pass (``enhance``) returned a beam's string
+          (*dict_choice*): the beams holding that string.
+        - Otherwise the beam the postprocessor chose (*selected_index*), also
+          when a safety rule rewrote its string or triage turned it into RAW:
+          that beam fed the rule, and the final string may match another beam
+          that played no part.
+        - A postprocessor that gives no index: the beams holding its string.
+        - A cleanup that cannot say what decided (``cleanup_source_known`` is
+          false, ``enhance`` only): every beam the result could rest on — the
+          postprocessor's pick and the beams holding the final string.
+
+        When no beam holds the string, every beam is a candidate. If the
+        candidates' decode states differ — say an unfinished beam and a
+        finished one, or one with invalid bytes and a valid one — the source
+        cannot be told and the call fails: picking whichever beam passes the
+        check would let the guard be bypassed. Candidates in one state are
+        interchangeable for the check; the lowest index is reported.
+
+        Raises:
+            BackendContractError: The source beam cannot be determined.
+        """
+        def holding(text):
+            return {i for i, w in enumerate(word_preds) if w == text}
+
+        if not cleanup_source_known:
+            candidates = holding(output) | (
+                {selected_index} if selected_index is not None else holding(pre_cleanup))
+            how = "cleanup_unknown"
+        elif dict_choice is not None:
+            candidates, how = holding(dict_choice), "dict_rerank_text"
+        elif selected_index is not None:
+            return selected_index, "postprocessor_index"
+        else:
+            candidates, how = holding(pre_cleanup), "text"
+        if not candidates:
+            candidates, how = set(range(len(word_decoded))), "any_beam"
+
+        def state(i):
+            d = word_decoded[i]
+            return (d.complete, d.utf8_valid, d.format_problem)
+
+        if len({state(i) for i in candidates}) > 1:
+            raise BackendContractError(
+                f"ufal: cannot tell which beam produced {output!r} for "
+                f"(sentence={model_input.sentence_id}, "
+                f"token={model_input.word_id}, "
+                f"raw={model_input.raw_token.text!r}): it may rest on beams "
+                f"{sorted(candidates)}, which are in different states (finished "
+                f"/ valid UTF-8 / format). No beam is chosen to pass the check."
+            )
+        return min(candidates), how
+
+    def _trace_attempt(self, model_input: ModelInput, profile: LangProfile,
+                       decision: str, *, final: bool, decoded=None,
+                       source_beam=None, selection=None, same_text=None) -> None:
+        """Hand one decision on a model-generated slot to the trace, if any."""
+        if self.trace_sink is None:
+            return
+        record = {
+            "sentence": model_input.sentence_id,
+            "token": model_input.word_id,
+            "raw": model_input.raw_token.text,
+            "decoder_max_length": profile.decoder_max_length,
+            "decision": decision,
+            "final": final,
+        }
+        if decoded is not None:
+            record.update(
+                source_beam=source_beam,
+                selection=selection,
+                ids=list(decoded.ids),
+                eos_index=decoded.eos_index,
+                complete=decoded.complete,
+                utf8_valid=decoded.utf8_valid,
+                utf8_error=decoded.utf8_error,
+                unexpected_ids=[list(p) for p in decoded.unexpected_ids],
+                content_without_span=decoded.content_without_span,
+                same_text_beams=same_text or [],
+            )
+        self.trace_sink(record)
 
     def _batch_extract_first_span(self, sequences, tokenizer) -> list[str]:
         """Extract first span from each sequence in a batch."""
@@ -1287,14 +1559,31 @@ class InferenceEngine:
             # multi-digit numbers and non-alphanumeric tokens).
             postprocessor_forced = postprocessor.is_passthrough(raw_text)
             output = postprocessor(raw_text, beam_pairs)
+            # Which beam the postprocessor chose, by index: two beams can
+            # decode to the same string (one unfinished or holding invalid
+            # bytes, one valid), and only the index says which was chosen.
+            selected_index = self._postprocessor_index(
+                postprocessor, raw_text, beam_pairs, output, mi,
+            )
 
             # Apply rule-based cleanup (uses original casing, not lowercased).
             # Safety rules (false-merge, punctuation-only, hyphen-prefix, and
             # casing-only for lowercasing profiles) always run. Dict
             # validation and confidence triage only run when enhance=True.
             pre_cleanup = output
+            # Under enhance, which beam string the dictionary pass returned (or
+            # None: the result rests on the postprocessor's pick). A cleanup
+            # that cannot say leaves the source to _source_beam's caution.
+            dict_choice: Optional[str] = None
+            cleanup_source_known = True
             if enhance:
-                output = cleanup.clean(mi.raw_token.text, output, beam_pairs)
+                clean_with_source = getattr(cleanup, "clean_with_source", None)
+                if callable(clean_with_source):
+                    output, dict_choice = clean_with_source(
+                        mi.raw_token.text, output, beam_pairs)
+                else:
+                    output = cleanup.clean(mi.raw_token.text, output, beam_pairs)
+                    cleanup_source_known = False
             else:
                 output = cleanup.safety_clean(mi.raw_token.text, output)
 
@@ -1327,45 +1616,99 @@ class InferenceEngine:
             # dictionary pass in particular — can select a *different* beam
             # than the postprocessor did, so validating the postprocessor's
             # pick would clear a truncated beam that then gets returned.
+            # The source is the beam the postprocessor chose, also when a
+            # safety rule rewrote its string (that beam fed the rule) — with or
+            # without ``enhance``. When the dictionary pass returned another
+            # beam's string, that string names the source; if it matches beams
+            # in different states, the source cannot be told and the call
+            # fails (see _source_beam).
             #
-            # When the final string is one of the beams, that beam is what to
-            # check. When a safety rule invented a string instead, no beam
-            # produced it, so the model candidate that fed the rule is what
-            # remains to validate.
-            if strict and word_decoded and not passthrough_output:
-                selected_beam = next(
-                    (i for i, w in enumerate(word_preds) if w == output), None,
+            # Two failures of the selected beam — it never finished, or its
+            # bytes are not valid UTF-8 — are generation failures: an
+            # unfinished beam first gets every configured retry; then a strict
+            # run with generation_failures="fail" raises, and otherwise the
+            # slot becomes a marked fallback (RAW text, source "fallback",
+            # ``failure`` set). A format problem is not one of them: it raises
+            # under strict, and keeps the historical best effort otherwise.
+            if passthrough_output:
+                self._trace_attempt(mi, profile, "passthrough", final=True)
+            elif word_decoded:
+                source_beam, selection = self._source_beam(
+                    selected_index, dict_choice, cleanup_source_known,
+                    output, pre_cleanup, word_preds, word_decoded, mi,
                 )
-                if selected_beam is None:
-                    selected_beam = next(
-                        (i for i, w in enumerate(word_preds) if w == pre_cleanup),
-                        0,
-                    )
-                selected = word_decoded[selected_beam]
-                if (not selected.complete and not selected.content_without_span
-                        and self.decoder_retry_max_length is not None
-                        and profile.decoder_max_length < self.decoder_retry_max_length):
-                    next_length = min(
-                        profile.decoder_max_length * 2, self.decoder_retry_max_length,
-                    )
-                    logger.warning(
-                        "UFAL retry: lang=%s sentence=%d token=%d selected beam "
-                        "incomplete; decoder_max_length %d -> %d (ceiling %d)",
-                        profile.lang, mi.sentence_id, mi.word_id,
-                        profile.decoder_max_length, next_length,
-                        self.decoder_retry_max_length,
-                    )
-                    # Re-run selection/cleanup/strict validation for this
-                    # target only. Keep completed neighbours and global IDs.
-                    predictions.extend(self._run_batch(
-                        [mi], model, tokenizer,
-                        replace(profile, decoder_max_length=next_length),
-                        postprocessor, cleanup, enhance=enhance, strict=strict,
-                    ))
-                    continue
-                self._check_selected_decode(
-                    selected, mi, profile, target_format,
+                selected = word_decoded[source_beam]
+                attempt = dict(
+                    decoded=selected, source_beam=source_beam, selection=selection,
+                    same_text=[
+                        {"index": i, "complete": word_decoded[i].complete,
+                         "utf8_valid": word_decoded[i].utf8_valid,
+                         "format_problem": word_decoded[i].format_problem}
+                        for i, w in enumerate(word_preds)
+                        if w == word_preds[source_beam] and i != source_beam
+                    ],
                 )
+                if selected.format_problem:
+                    if strict:
+                        self._trace_attempt(mi, profile, "format_error",
+                                            final=True, **attempt)
+                        self._check_selected_decode(
+                            selected, mi, profile, target_format,
+                        )
+                    self._trace_attempt(mi, profile, "accepted_lenient",
+                                        final=True, **attempt)
+                else:
+                    kind = (GENERATION_FAILURE_INCOMPLETE if not selected.complete
+                            else GENERATION_FAILURE_INVALID_UTF8 if not selected.utf8_valid
+                            else None)
+                    if (kind == GENERATION_FAILURE_INCOMPLETE
+                            and self.decoder_retry_max_length is not None
+                            and profile.decoder_max_length < self.decoder_retry_max_length):
+                        next_length = min(
+                            profile.decoder_max_length * 2, self.decoder_retry_max_length,
+                        )
+                        logger.warning(
+                            "UFAL retry: lang=%s sentence=%d token=%d selected beam "
+                            "incomplete; decoder_max_length %d -> %d (ceiling %d)",
+                            profile.lang, mi.sentence_id, mi.word_id,
+                            profile.decoder_max_length, next_length,
+                            self.decoder_retry_max_length,
+                        )
+                        self._trace_attempt(mi, profile, "retry", final=False, **attempt)
+                        # Re-run selection/cleanup/validation for this target
+                        # only. Keep completed neighbours and global IDs.
+                        predictions.extend(self._run_batch(
+                            [mi], model, tokenizer,
+                            replace(profile, decoder_max_length=next_length),
+                            postprocessor, cleanup, enhance=enhance, strict=strict,
+                        ))
+                        continue
+                    if kind is not None:
+                        self._trace_attempt(mi, profile, kind, final=True, **attempt)
+                        if strict and self.generation_failures == "fail":
+                            self._check_selected_decode(
+                                selected, mi, profile, target_format,
+                            )
+                            raise BackendContractError(   # pragma: no cover
+                                f"ufal: internal error: {kind} was not raised")
+                        logger.warning(
+                            "UFAL generation failure recorded: lang=%s sentence=%d "
+                            "token=%d %s at decoder_max_length=%d",
+                            profile.lang, mi.sentence_id, mi.word_id, kind,
+                            profile.decoder_max_length,
+                        )
+                        predictions.append(WordPrediction(
+                            sentence_id=mi.sentence_id,
+                            word_id=mi.word_id,
+                            raw_token_text=mi.raw_token.text,
+                            output=mi.raw_token.text,
+                            score=0.0,
+                            all_beams=beam_pairs,
+                            source=FALLBACK_SOURCE,
+                            failure=kind,
+                        ))
+                        continue
+                    self._trace_attempt(mi, profile, "accepted", final=True, **attempt)
 
             source = classify_source(postprocessor_forced, output, pre_cleanup)
 

@@ -450,6 +450,126 @@ class TestOptionValidation:
 # Round 2 — regressions found reviewing the first pass
 # ---------------------------------------------------------------------------
 
+def _utf8_ids(data) -> list[int]:
+    """Byte IDs (ByT5: byte + 3) of *data*, a str (UTF-8 encoded) or bytes."""
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    return [b + 3 for b in raw]
+
+
+class _IgnoringTokenizer:
+    """Decodes like ByT5 in Transformers 5.9.0: invalid bytes are dropped."""
+
+    def decode(self, ids, skip_special_tokens=False):
+        if hasattr(ids, "tolist"):
+            ids = ids.tolist()
+        return bytes(i - 3 for i in ids if 3 <= i <= 258).decode("utf-8", errors="ignore")
+
+
+class TestUtf8AndUnexpectedIds:
+    """
+    Validity is read from the IDs, never from the tokenizer's text: ByT5's
+    decode drops invalid bytes, so the text of a broken output looks valid.
+    The two shapes from diagnostic job 192198 are reproduced with made-up IDs.
+    """
+
+    def test_valid_multibyte_plain_target(self):
+        seq = _ids(0, *_utf8_ids("không"), 1)
+        decoded = InferenceEngine._decode_plain_target(seq, _IgnoringTokenizer())
+        assert (decoded.text, decoded.complete, decoded.utf8_valid) == ("không", True, True)
+        assert decoded.eos_index == 1 + len("không".encode())
+        assert decoded.unexpected_ids == () and decoded.format_problem is False
+
+    def test_eos_after_a_partial_character_is_invalid_utf8(self):
+        """`ko` shape: EOS right after the first two bytes (e3 85) of a 3-byte character."""
+        payload = ("ㅋ" * 3).encode() + b"\xe3\x85"
+        seq = _ids(0, *_utf8_ids(payload), 1)
+        decoded = InferenceEngine._decode_plain_target(seq, _IgnoringTokenizer())
+        assert decoded.text == "ㅋ" * 3            # what the tokenizer reports
+        assert decoded.complete is True
+        assert decoded.utf8_valid is False
+        assert "unexpected end of data at byte 9 of 11" in decoded.utf8_error
+
+    def test_truncated_in_the_middle_of_a_character_is_incomplete(self):
+        """`ja` shape: no EOS, the last character cut after e5 b1."""
+        payload = "鍵山".encode() + b"\xe5\xb1"
+        decoded = InferenceEngine._decode_plain_target(
+            _ids(0, *_utf8_ids(payload)), _IgnoringTokenizer())
+        assert decoded.complete is False and decoded.utf8_valid is False
+
+    @pytest.mark.parametrize("payload, reason", [
+        (b"\xc3\x28", "invalid continuation byte"),
+        (b"\xff", "invalid start byte"),
+        (b"\xc0\xaf", "invalid start byte"),           # overlong encoding
+    ])
+    def test_malformed_bytes_before_eos_are_invalid(self, payload, reason):
+        decoded = InferenceEngine._decode_plain_target(
+            _ids(0, *_utf8_ids(b"ok" + payload), 1), _IgnoringTokenizer())
+        assert decoded.complete is True and decoded.utf8_valid is False
+        assert reason in decoded.utf8_error
+
+    @pytest.mark.parametrize("bad_id", [2, 259, 383])
+    def test_unk_or_sentinel_in_a_plain_target_is_a_format_problem(self, bad_id):
+        seq = _ids(0, *_utf8_ids("ab"), bad_id, *_utf8_ids("c"), 1)
+        decoded = InferenceEngine._decode_plain_target(seq, _IgnoringTokenizer())
+        assert decoded.unexpected_ids == ((3, bad_id),)
+        assert decoded.format_problem is True
+
+    def test_padding_inside_the_sequence_is_unexpected(self):
+        seq = _ids(0, *_utf8_ids("ab"), 0, *_utf8_ids("c"), 1)
+        assert InferenceEngine._decode_plain_target(
+            seq, _IgnoringTokenizer()).unexpected_ids == ((3, 0),)
+
+    def test_trailing_padding_is_not_unexpected(self):
+        unfinished = _ids(0, *_utf8_ids("abc"), 0, 0)
+        finished = _ids(0, *_utf8_ids("abc"), 1, 0, 0)
+        for seq in (unfinished, finished):
+            assert InferenceEngine._decode_plain_target(
+                seq, _IgnoringTokenizer()).unexpected_ids == ()
+
+    def test_content_after_eos_is_unexpected(self):
+        seq = _ids(0, *_utf8_ids("ab"), 1, *_utf8_ids("x"), 0)
+        decoded = InferenceEngine._decode_plain_target(seq, _IgnoringTokenizer())
+        assert decoded.unexpected_ids == ((4, ord("x") + 3),)
+        assert decoded.utf8_valid is True           # the payload before EOS is fine
+
+    def test_eos_only_plain_target_is_a_valid_empty_prediction(self):
+        decoded = InferenceEngine._decode_plain_target(_ids(0, 1), _IgnoringTokenizer())
+        assert (decoded.text, decoded.complete, decoded.utf8_valid) == ("", True, True)
+
+    def test_invalid_bytes_inside_a_span(self):
+        seq = _ids(383, *_utf8_ids(b"ok\xe3\x85"), 382, 1)
+        decoded = InferenceEngine._decode_span_target(seq, _IgnoringTokenizer())
+        assert decoded.complete is True and decoded.utf8_valid is False
+
+    def test_empty_span_is_valid(self):
+        decoded = InferenceEngine._decode_span_target(_ids(383, 382, 1), _IgnoringTokenizer())
+        assert (decoded.text, decoded.complete, decoded.utf8_valid) == ("", True, True)
+
+    def test_check_names_each_failure_kind(self):
+        from mlnorm.backends.ufal.inference import UfalGenerationFailure
+        from mlnorm.profiles import get_profile
+
+        profile = get_profile("ko")
+        mi = _model_input("ㅋㅋㅋ", sent=20, word=14)
+        tok = _IgnoringTokenizer()
+        invalid = InferenceEngine._decode_plain_target(
+            _ids(0, *_utf8_ids(("ㅋ" * 3).encode() + b"\xe3\x85"), 1), tok)
+        with pytest.raises(UfalGenerationFailure, match="not valid UTF-8") as err:
+            InferenceEngine._check_selected_decode(invalid, mi, profile, "plain")
+        assert (err.value.kind, err.value.sentence_id, err.value.word_id) == (
+            "invalid_utf8", 20, 14)
+
+        unfinished = InferenceEngine._decode_plain_target(_ids(0, *_utf8_ids("ㅋㅋ")), tok)
+        with pytest.raises(UfalGenerationFailure, match="did not finish") as err:
+            InferenceEngine._check_selected_decode(unfinished, mi, profile, "plain")
+        assert err.value.kind == "incomplete_generation"
+
+        malformed = InferenceEngine._decode_plain_target(_ids(0, 3 + 97, 259, 1), tok)
+        with pytest.raises(BackendContractError, match="cannot hold") as err:
+            InferenceEngine._check_selected_decode(malformed, mi, profile, "plain")
+        assert not isinstance(err.value, UfalGenerationFailure)
+
+
 class TestPlainTextUnderSpanReader:
     """
     Content with no sentinel is a *format mismatch*, not an empty prediction.
@@ -863,9 +983,15 @@ class TestCompletionFollowsCleanupSelection:
             cleanup, enhance=True, strict=strict,
         )
 
+    # Each fake says what decided its result, as CleanupRules.clean_with_source
+    # does: the beam string the dictionary pass returned, or None when the
+    # result rests on the postprocessor's pick (a safety rule rewrote it).
     class _PicksTruncated:
         def clean(self, raw, output, beam_pairs):
             return beam_pairs[1][0]
+
+        def clean_with_source(self, raw, output, beam_pairs):
+            return beam_pairs[1][0], beam_pairs[1][0]
 
         def safety_clean(self, raw, output):
             return output
@@ -874,12 +1000,26 @@ class TestCompletionFollowsCleanupSelection:
         def clean(self, raw, output, beam_pairs):
             return beam_pairs[0][0]
 
+        def clean_with_source(self, raw, output, beam_pairs):
+            return beam_pairs[0][0], beam_pairs[0][0]
+
         def safety_clean(self, raw, output):
             return output
 
     class _InventsAString:
         def clean(self, raw, output, beam_pairs):
             return "Gut"          # casing rule — matches no beam
+
+        def clean_with_source(self, raw, output, beam_pairs):
+            return "Gut", None
+
+        def safety_clean(self, raw, output):
+            return output
+
+    class _SaysNothing:
+        """Returns the truncated beam's string but cannot say what decided."""
+        def clean(self, raw, output, beam_pairs):
+            return beam_pairs[1][0]
 
         def safety_clean(self, raw, output):
             return output
@@ -897,9 +1037,20 @@ class TestCompletionFollowsCleanupSelection:
         result = self._run(self._InventsAString())
         assert result[0].output == "Gut"
 
-    def test_lenient_mode_still_returns_the_truncated_beam(self):
+    def test_lenient_mode_marks_the_truncated_beam_as_a_fallback(self):
+        """strict=False no longer returns a prefix: the slot is a marked
+        fallback (RAW text, source "fallback", failure recorded)."""
         result = self._run(self._PicksTruncated(), strict=False)
-        assert result[0].output == "besser"
+        assert result[0].output == "gud"
+        assert result[0].source == "fallback"
+        assert result[0].failure == "incomplete_generation"
+
+    @pytest.mark.parametrize("strict", [True, False])
+    def test_a_cleanup_that_cannot_name_its_source_stops_on_mixed_states(self, strict):
+        """The result may rest on the postprocessor's pick (finished) or on the
+        beam holding the string (truncated): no beam is chosen for the check."""
+        with pytest.raises(BackendContractError, match="cannot tell which beam"):
+            self._run(self._SaysNothing(), strict=strict)
 
 
 class TestCompatibilityResolvedBeforeInput:

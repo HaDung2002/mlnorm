@@ -61,6 +61,35 @@ class AbstractPostprocessor:
         predictions.sort(key=lambda item: item[1], reverse=True)
         return predictions
 
+    def select_index(
+        self, raw: str, predictions: list[tuple[str, float]]
+    ) -> Optional[int]:
+        """
+        Index into *predictions* of the candidate ``__call__`` returns.
+
+        ``None`` for a passthrough (the output is RAW, no beam is used) or an
+        empty list. Mirrors :meth:`rebalance` followed by "pick the top": the
+        identity candidate gets ``log(bias)``, candidates are ordered by score
+        with ties kept in their original order (both sorts are stable), and
+        the first one wins.
+
+        The index names the beam that was chosen. Looking a beam up by its
+        text cannot: two beams may decode to the same string — a truncated
+        beam and a finished one, or a beam whose invalid bytes the tokenizer
+        dropped and a valid one — and a check on the wrong one passes or
+        fails for a reason that has nothing to do with the output.
+        """
+        if self.is_passthrough(raw) or not predictions:
+            return None
+        log_bias = math.log(self.bias) if self.bias != 1.0 else 0.0
+        order = sorted(
+            range(len(predictions)),
+            key=lambda i: (predictions[i][1] + log_bias
+                           if predictions[i][0] == raw else predictions[i][1]),
+            reverse=True,
+        )
+        return order[0]
+
 
 class AlnumPostprocessor(AbstractPostprocessor):
     """
@@ -411,8 +440,27 @@ class CleanupRules:
         self, raw: str, output: str, beam_pairs: list[tuple[str, float]]
     ) -> str:
         """Apply safety rules, dict validation, then confidence triage."""
+        return self.clean_with_source(raw, output, beam_pairs)[0]
+
+    def clean_with_source(
+        self, raw: str, output: str, beam_pairs: list[tuple[str, float]]
+    ) -> tuple[str, Optional[str]]:
+        """:meth:`clean`, and the beam string the result rests on.
+
+        Returns ``(result, dict_choice)``. ``dict_choice`` is the beam string
+        the dictionary reranking put first when it replaced the output, else
+        ``None``: the result then rests on *output* — the postprocessor's pick,
+        possibly rewritten by a safety rule. Confidence triage may still turn
+        either into *raw*; the decision rested on the same beam.
+
+        A caller that checks the beam behind the result needs this: a safety
+        rule can rewrite the pick into a string that another beam also holds,
+        and looking the result up by its string would then check that other
+        beam.
+        """
         # Safety rules (Idea 6) — always applied
         output = self.safety_clean(raw, output)
+        dict_choice: Optional[str] = None
 
         # Dictionary validation (Tier-1) — soft-rerank beams, but only
         # override the current output when it is OOV. If the model+enhance
@@ -421,12 +469,13 @@ class CleanupRules:
         if self._dict_validator is not None and output != "" and raw.replace("'", "").isalnum():
             if not self._dict_validator.is_known(output):
                 beam_pairs = self._dict_validator.rerank(raw, beam_pairs)
-                output = beam_pairs[0][0] if beam_pairs else output
+                if beam_pairs:
+                    output = dict_choice = beam_pairs[0][0]
 
         # Confidence triage (Idea 8) — conservative fallback for low confidence
         if self._triage.should_fallback_to_copy(raw, output, beam_pairs):
             output = raw
-        return output
+        return output, dict_choice
 
     def _hyphen_prefix(self, raw: str, output: str) -> str:
         """6a: Remove spurious hyphen prefix (observed in Serbian)."""

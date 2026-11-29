@@ -88,6 +88,26 @@ class Candidate:
 #: that never emit this tag (UFAL, MFR) are unaffected.
 DELETION_SOURCE = "deletion"
 
+#: ``Candidate.source`` of a slot the model produced no usable prediction for,
+#: recorded instead of raised. Its text is the RAW token, but it is not a
+#: COPY decision of the model: :attr:`TokenPrediction.generation_failure`
+#: says why, and a scorer counts the slot as wrong whatever the text.
+FALLBACK_SOURCE = "fallback"
+
+#: Generation failures a backend may record instead of raising. Bytes that are
+#: not valid UTF-8, and a selected candidate that never finished within the
+#: decoder budget once every configured retry is spent. Nothing else.
+GENERATION_FAILURE_INVALID_UTF8 = "invalid_utf8"
+GENERATION_FAILURE_INCOMPLETE = "incomplete_generation"
+GENERATION_FAILURES = (GENERATION_FAILURE_INVALID_UTF8, GENERATION_FAILURE_INCOMPLETE)
+
+#: Per-slot status written next to the tokens when failures are recorded:
+#: ``{"version": SLOT_STATUS_VERSION, "values": [...]}``, one value per slot,
+#: ``SLOT_STATUS_OK`` or one of :data:`GENERATION_FAILURES`.
+SLOT_STATUS_FIELD = "slot_status"
+SLOT_STATUS_VERSION = 1
+SLOT_STATUS_OK = "ok"
+
 
 @dataclass
 class TokenPrediction:
@@ -116,6 +136,12 @@ class TokenPrediction:
             hides the ``llm`` underneath). ``None``: not recorded — the
             backend that returned the prediction decides
             (``Backend.overlap_aware_prediction``).
+        generation_failure: Why the model produced no usable prediction for
+            this slot, when the backend recorded the failure instead of
+            raising: ``"invalid_utf8"`` or ``"incomplete_generation"``
+            (:data:`GENERATION_FAILURES`). The candidate is then a marked
+            fallback (source ``"fallback"``), never a prediction. ``None``
+            for every prediction the model actually made.
     """
     token_index: int
     candidates: list[Candidate]
@@ -123,6 +149,7 @@ class TokenPrediction:
     abstained: bool = False
     copy_score: Optional[float] = None
     overlap_aware_reattachment: Optional[bool] = None
+    generation_failure: Optional[str] = None
 
     @property
     def output(self) -> str:

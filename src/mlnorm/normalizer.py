@@ -31,7 +31,7 @@ from mlnorm.backend import (
     apply_abstention, make_backend, validate_predictions, validate_text_predictions,
 )
 from mlnorm.models import (
-    Alignment, NormalizationResult, NormalizedToken, Token,
+    SLOT_STATUS_OK, Alignment, NormalizationResult, NormalizedToken, Token,
 )
 from mlnorm.profiles import LangProfile, get_profile
 from mlnorm.protection import is_identifier
@@ -170,7 +170,7 @@ def _build_alignment_records(
                 source = pred.candidates[0].source
             else:
                 source = ""
-            token_entries.append({
+            entry = {
                 "raw_idx": idx,
                 "raw": raw,
                 "norm": norm,
@@ -179,7 +179,13 @@ def _build_alignment_records(
                 "backend": pred.backend,
                 "candidate_source": source,
                 "abstained": pred.abstained,
-            })
+            }
+            # Only present for a recorded generation failure, so records of
+            # every prediction the model made keep their shape.
+            failure = getattr(pred, "generation_failure", None)
+            if failure is not None:
+                entry["generation_failure"] = failure
+            token_entries.append(entry)
         records.append({
             "sentence_idx": sentence_offset + si,
             "tokens": token_entries,
@@ -1374,6 +1380,7 @@ class Normalizer:
         strict: bool = True,
         sentence_ids: Optional[Sequence[int]] = None,
         trace=None,
+        slot_status: Optional[list] = None,
     ) -> tuple[list[list[str]], list[dict]]:
         """
         Normalize pre-tokenized sentences, bypassing the front-end tokenizer.
@@ -1420,6 +1427,13 @@ class Normalizer:
                 its requests and responses under the same scope. Only the LLM
                 backend can be traced: any other raises ``LlmTraceError``
                 before inference. It never changes the result.
+            slot_status: An empty list to fill with one list per sentence,
+                one value per slot: ``"ok"``, or the generation failure the
+                backend recorded for the slot instead of raising
+                (``"invalid_utf8"``, ``"incomplete_generation"``; UFAL with
+                ``generation_failures="record"`` or ``strict=False``). A slot
+                whose output the model does not decide (a protected token) is
+                ``"ok"``. It never changes the result.
 
         Returns:
             A tuple of ``(normalized_sentences, alignment_records)``:
@@ -1438,6 +1452,10 @@ class Normalizer:
         options = self._make_predict_options(
             force_token_mode=True, strict=strict, backend=backend,
         )
+        if slot_status is not None:
+            # The caller keeps a per-slot status, so a backend that records
+            # generation failures in place of raising may do so here.
+            options = replace(options, slot_status=True)
         if trace is not None:
             _check_traceable(backend)
 
@@ -1645,6 +1663,11 @@ class Normalizer:
         # prediction still says so: after this point it is only an empty
         # string, which punctuation restoration would otherwise build on.
         normalized: list[list[str]] = [list(s) for s in clean_sentences]
+        # Per slot: "ok" or the generation failure recorded for it.
+        statuses: Optional[list[list[str]]] = (
+            [[SLOT_STATUS_OK] * len(s) for s in sentences]
+            if slot_status is not None else None
+        )
         deleted: set[tuple[int, int]] = set()
         # Punctuation policy per slot, from the backend that produced its
         # prediction (a cascade answers for its stage). Read from the class,
@@ -1660,6 +1683,9 @@ class Normalizer:
                 orig_ti = start + pred.token_index
                 if orig_ti < len(normalized[orig_si]):
                     normalized[orig_si][orig_ti] = pred.output
+                    failure = getattr(pred, "generation_failure", None)
+                    if statuses is not None and failure is not None:
+                        statuses[orig_si][orig_ti] = failure
                     if (
                         pred.candidates[0].source == DELETION_SOURCE
                         and pred.output == ""
@@ -1723,6 +1749,9 @@ class Normalizer:
                 for ti in indices:
                     if ti < len(normalized[si]):
                         normalized[si][ti] = sentences[si][ti]
+                        if statuses is not None:
+                            # Restored verbatim: the model does not decide it.
+                            statuses[si][ti] = SLOT_STATUS_OK
                         if traced is not None and (si, ti) in traced:
                             traced[(si, ti)]["stages"].append({
                                 "stage": "protection", "value": normalized[si][ti],
@@ -1747,6 +1776,8 @@ class Normalizer:
         if alignment:
             _finalize_alignment(alignment, sentences, normalized, clean_sentences)
 
+        if statuses is not None:
+            slot_status.extend(statuses)
         return normalized, alignment
 
 

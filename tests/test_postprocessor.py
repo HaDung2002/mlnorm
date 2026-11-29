@@ -588,3 +588,47 @@ class TestSafetyClean:
         # trigger here because there's no COPY candidate in beams)
         clean_result = rules.clean(raw, output, beams)
         assert safety_result == clean_result
+
+
+# ---------------------------------------------------------------------------
+# select_index: the beam the postprocessor chose, by index
+# ---------------------------------------------------------------------------
+
+import itertools  # noqa: E402
+
+import pytest  # noqa: E402
+
+from mlnorm.postprocessor import AlnumPostprocessor, NonePostprocessor  # noqa: E402
+
+
+@pytest.mark.parametrize("cls", [AlnumPostprocessor, NonePostprocessor])
+@pytest.mark.parametrize("bias", [0.5, 1.0, 2.0, 50.0])
+def test_select_index_names_the_candidate_call_returns(cls, bias):
+    """Exhaustive over small beam lists: ties, duplicate strings, identity
+    candidates in any position."""
+    pp = cls(bias)
+    raw = "abc"
+    texts = ["abc", "abd", "abd", "x"]
+    scores = [-0.5, -0.5, -0.2, -1.0]
+    for perm in itertools.permutations(range(4)):
+        beams = [(texts[i], scores[i]) for i in perm]
+        index = pp.select_index(raw, beams)
+        assert beams[index][0] == pp(raw, beams)
+
+
+def test_select_index_keeps_beam_order_on_ties():
+    pp = AlnumPostprocessor(1.0)
+    beams = [("first", -0.3), ("second", -0.3)]
+    assert pp.select_index("raw", beams) == 0 and pp("raw", beams) == "first"
+
+
+def test_select_index_prefers_the_first_beam_of_a_duplicated_string():
+    """Two beams decode to the same string: the higher-ranked one is chosen."""
+    pp = AlnumPostprocessor(1.0)
+    assert pp.select_index("raw", [("same", -0.1), ("same", -0.1), ("other", -0.5)]) == 0
+
+
+def test_select_index_is_none_for_a_passthrough_or_no_beams():
+    assert AlnumPostprocessor(1.0).select_index("...", [("x", -0.1)]) is None
+    assert AlnumPostprocessor(1.0).select_index("12", [("x", -0.1)]) is None
+    assert NonePostprocessor(1.0).select_index("abc", []) is None

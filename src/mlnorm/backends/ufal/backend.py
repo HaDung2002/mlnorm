@@ -29,7 +29,8 @@ from mlnorm.backend import (
     TokenPrediction,
     register_backend,
 )
-from mlnorm.models import Token
+from mlnorm.backends.ufal.generation_policy import DECODE_VALIDATION_POLICY
+from mlnorm.models import FALLBACK_SOURCE, Token
 from mlnorm.postprocessor import load_dict_validator
 from mlnorm.profiles import LangProfile, get_profile
 
@@ -60,9 +61,18 @@ class UfalBackend(Backend):
         freq_path: Explicit path to a wortschatz *-words.txt file (overrides auto).
         lambda_freq: Dictionary reranking weight (default: 0.5).
         oov_penalty: Penalty for out-of-vocabulary words (default: -5.0).
-        decoder_retry_max_length: Optional finite output-ID ceiling. Under
-            strict execution, retry incomplete selected candidates with a
-            doubled decoder budget up to this ceiling; otherwise fail.
+        decoder_retry_max_length: Optional finite output-ID ceiling. Retry
+            incomplete selected candidates with a doubled decoder budget up
+            to this ceiling before treating them as a generation failure.
+        generation_failures: ``"fail"`` (default) or ``"record"``. What a
+            strict run does with a selected candidate whose bytes are not
+            valid UTF-8, or that never finished once the retries are spent:
+            ``"fail"`` raises; ``"record"`` returns a marked fallback (RAW
+            text, source ``"fallback"``, ``generation_failure`` set) and
+            writes a per-slot status next to the output tokens. Every other
+            strict check is unchanged. Under ``strict=False`` the two failures
+            are always a marked fallback. See
+            :mod:`mlnorm.backends.ufal.generation_policy`.
         compatibility_map: Declarations for checkpoints mlnorm ships none
             for, keyed by checkpoint; each states ``whitespace``,
             ``target_format`` and ``sentinel_id_0_model`` and, for a Hub
@@ -109,15 +119,22 @@ class UfalBackend(Backend):
         context_policy: Optional[str] = None,
         decoder_retry_max_length: Optional[int] = None,
         allow_convention_override: bool = False,
+        generation_failures: str = "fail",
     ):
         from mlnorm.backends.ufal.conventions import (
             validate_compatibility_map, validate_override_flag,
         )
+        from mlnorm.backends.ufal.generation_policy import validate_generation_failures
 
         if decoder_retry_max_length is not None and (
             type(decoder_retry_max_length) is not int or decoder_retry_max_length < 2
         ):
             raise ValueError("decoder_retry_max_length must be an integer >= 2 or None")
+        self._generation_failures = validate_generation_failures(generation_failures)
+        # Recorded generation failures since the last take_counters(), by kind.
+        self._failure_counters: dict[str, int] = {}
+        # Optional per-attempt trace (UfalTraceWriter); see set_trace().
+        self._trace = None
         # Private copies, nested levels included, taken once: the caller may
         # change its dicts after the backend is built. What the backend
         # resolves, what its registry loads and what a checkpoint binding
@@ -227,6 +244,7 @@ class UfalBackend(Backend):
             "dict_validation": self._dict_validation,
             "enhance": self._enhance,
             "freq_path": self._freq_path,
+            "generation_failures": self._generation_failures,
             "lambda_freq": self._lambda_freq,
             "max_context_bytes": self._max_context_bytes,
             "max_encoded_length": self._max_encoded_length,
@@ -283,6 +301,7 @@ class UfalBackend(Backend):
                 batch_size=self._batch_size,
                 max_encoded_length=self._max_encoded_length,
                 decoder_retry_max_length=self._decoder_retry_max_length,
+                generation_failures=self._generation_failures,
             )
         return self._engine
 
@@ -369,7 +388,43 @@ class UfalBackend(Backend):
                 "incomplete_selected_beam_double_v1"
                 if self._decoder_retry_max_length is not None else None
             ),
+            # What counts as a usable selected candidate, and what happens to
+            # one that is not (raise, or a marked fallback per slot).
+            "decode_validation_policy": DECODE_VALIDATION_POLICY,
+            "generation_failures": self._generation_failures,
         }
+
+    # ------------------------------------------------------------------
+    # Generation failures: counters, per-slot status, trace
+    # ------------------------------------------------------------------
+
+    @property
+    def slot_status_enabled(self) -> bool:
+        """True when recorded failures are written as a per-slot status.
+
+        Only ``generation_failures="record"``: under the default a failure
+        stops a strict run, so every written slot is a model prediction.
+        """
+        return self._generation_failures == "record"
+
+    def take_counters(self) -> dict[str, int]:
+        """Recorded generation failures since the last call, by kind; reset.
+
+        Taken, not read, so a runner can attribute them to one batch: counts
+        from a batch that raised are dropped at the next take.
+        """
+        taken = dict(self._failure_counters)
+        self._failure_counters = {}
+        return taken
+
+    def set_trace(self, trace) -> None:
+        """Send every decision on a model-generated slot to *trace*.
+
+        *trace* has ``attempt(record)``; see
+        :class:`mlnorm.backends.ufal.trace.UfalTraceWriter`. ``None`` stops
+        tracing. Tracing changes no prediction.
+        """
+        self._trace = trace
 
     def predict(
         self,
@@ -387,6 +442,20 @@ class UfalBackend(Backend):
         4. Convert WordPrediction → TokenPrediction per sentence.
         """
         from mlnorm.backends.ufal.input_construction import construct_inputs
+
+        # Before any model is loaded: a recorded failure is a RAW fallback,
+        # told apart from a prediction only by the per-slot status, so a
+        # strict call whose caller keeps none (a string-mode normalize, a
+        # cascade, a direct call) must not record one.
+        if (self._generation_failures == "record" and options.strict
+                and not options.slot_status):
+            raise BackendContractError(
+                "ufal: generation_failures='record' replaces a failed slot with "
+                "a RAW fallback that only the per-slot status marks, and this "
+                "call keeps no per-slot status. Use normalize-tokens (or "
+                "Normalizer.normalize_tokens(slot_status=[...])), or the "
+                "default generation_failures='fail'."
+            )
 
         engine = self._ensure_engine()
 
@@ -466,11 +535,22 @@ class UfalBackend(Backend):
             dict_validator = self._dict_validators[lang]
 
         # Stage 4: run inference (beam search + postprocessor + optional cleanup)
-        word_predictions = engine.run(
-            model_inputs, profile, enhance=self._enhance,
-            dict_validator=dict_validator,
-            strict=options.strict,
-        )
+        if self._trace is not None:
+            engine.trace_sink = self._trace_sink(lang, options)
+        try:
+            word_predictions = engine.run(
+                model_inputs, profile, enhance=self._enhance,
+                dict_validator=dict_validator,
+                strict=options.strict,
+            )
+        finally:
+            engine.trace_sink = None
+            if self._trace is not None:
+                self._trace.flush()
+        for wp in word_predictions:
+            failure = getattr(wp, "failure", None)
+            if failure is not None:
+                self._failure_counters[failure] = self._failure_counters.get(failure, 0) + 1
 
         # Convert WordPrediction → TokenPrediction, organized by sentence.
         # This replaces the outputs_by_sent reassembly in normalizer.py.
@@ -480,6 +560,38 @@ class UfalBackend(Backend):
             lowercase=profile.lowercase,
             strict=options.strict,
         )
+
+    def _trace_sink(self, lang: str, options: PredictOptions):
+        """
+        A sink that names each traced slot the way the caller does.
+
+        The engine sees sentences by their position in this call and tokens by
+        their position in the (possibly split) sentence. ``slot_sources``
+        maps both back to the caller's ``sentence_idx`` and original slot;
+        without it the positions are recorded as given.
+        """
+        sources = options.slot_sources
+        trace = self._trace
+
+        def sink(record: dict) -> None:
+            local_sentence, local_token = record["sentence"], record["token"]
+            if sources is None:
+                sentence_idx, slot = local_sentence, local_token
+            else:
+                # A slot the addresses do not cover would be traced under a
+                # wrong or missing name; replay keys on these names.
+                if not (0 <= local_sentence < len(sources)
+                        and 0 <= local_token < len(sources[local_sentence].slots)):
+                    raise BackendContractError(
+                        f"ufal: trace: no slot address for (sentence={local_sentence}, "
+                        f"token={local_token}) in this call's {len(sources)} "
+                        f"sentence address(es)")
+                src = sources[local_sentence]
+                sentence_idx, slot = src.sentence_id, src.slots[local_token]
+            trace.attempt({"lang": lang, "sentence_idx": sentence_idx, "slot": slot,
+                           **{k: v for k, v in record.items()
+                              if k not in ("sentence", "token")}})
+        return sink
 
     @staticmethod
     def _check_prediction_keys(sentences, word_predictions) -> None:
@@ -575,7 +687,22 @@ class UfalBackend(Backend):
             for word_id in range(len(sent_tokens)):
                 wp = pred_index.get((sent_id, word_id))
                 token_text = sent_tokens[word_id].text
-                if wp is not None:
+                failure = getattr(wp, "failure", None) if wp is not None else None
+                if failure is not None:
+                    # A recorded generation failure: a marker, not a
+                    # prediction. No beams are attached and no copy score is
+                    # claimed, so nothing downstream mistakes it for the
+                    # model's COPY decision.
+                    sent_preds.append(
+                        TokenPrediction(
+                            token_index=word_id,
+                            candidates=[Candidate(text=token_text, score=0.0,
+                                                  source=FALLBACK_SOURCE)],
+                            backend="ufal",
+                            generation_failure=failure,
+                        )
+                    )
+                elif wp is not None:
                     # Build candidates[0] from the final postprocessed output
                     # and the score of the selected candidate (matched from
                     # the beam list in inference.py).  wp.source tracks whether
