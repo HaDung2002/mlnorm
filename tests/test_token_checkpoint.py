@@ -569,6 +569,34 @@ def test_checkpoint_from_before_the_recovery_schedule_resumes_with_the_transitio
         == [("recovery_schedule", None, "token-slots-recovery-schedule/1", 4)]
 
 
+def test_checkpoint_from_before_blank_out_recovery_resumes_with_the_transition(files, monkeypatch):
+    # A checkpoint written by a wheel without the blank-out note (e.g. 33fcdaa)
+    # continues under it as one explicit, recorded transition.
+    import mlnorm.checkpoint as ckpt
+    real = _identity_without(monkeypatch, "blank_out_recovery")
+    failed_attempt(files)
+    monkeypatch.setattr(ckpt, "backend_identity", real)
+    fake, rep = Fake(), FileReport(str(files["src"]), str(files["out"]))
+    run(files, fake, "c2.jsonl", "c1.jsonl", report=rep)
+    assert fake.sids == SIDS[4:]
+    assert [(t["field"], t["from"], t["to"], t["records_before"]) for t in rep.checkpoint["version_transitions"]] \
+        == [("blank_out_recovery", None, "token-slots-blank-out-recovery/1", 4)]
+
+
+@pytest.mark.parametrize("values", [{"blank_out_recovery": "token-slots-blank-out-recovery/0"},
+                                    {"prompt": "token-slots-prompt/3"}])
+def test_blank_out_transition_relaxes_nothing_else(files, monkeypatch, values):
+    import mlnorm.checkpoint as ckpt
+    fields = () if "blank_out_recovery" in values else ("blank_out_recovery",)
+    real = _identity_without(monkeypatch, *fields, **values)
+    failed_attempt(files)
+    monkeypatch.setattr(ckpt, "backend_identity", real)
+    fake = Fake()
+    with pytest.raises(CheckpointError, match="incompatible"):
+        run(files, fake, "c2.jsonl", "c1.jsonl")
+    assert fake.sids == []
+
+
 # ---------------------------------------------------------------------------
 # A NUL character (U+0000) is not valid output: it is never committed, and a
 # checkpoint that already holds one (written before this guard) is never

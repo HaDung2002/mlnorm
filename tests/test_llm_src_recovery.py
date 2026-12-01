@@ -323,7 +323,19 @@ def test_other_rejections_leave_schema_unchanged(server, kind):
     server.script = script
     assert nz_for().normalize_tokens([["u", "late"]])[0] == [["you", "late"]]
     assert len(server.bodies) == 2
-    assert server.bodies[0] == server.bodies[1]
+    if kind != "blank":
+        assert server.bodies[0] == server.bodies[1]
+        return
+    # A blank "out" (token-slots-blank-out-recovery/1): the recovery appends a
+    # note naming the blank target to the system prompt. Everything else --
+    # user message, schema, max_tokens and the other arguments -- is unchanged.
+    first, recovery = server.bodies
+    assert {k: v for k, v in first.items() if k != "messages"} == \
+        {k: v for k, v in recovery.items() if k != "messages"}
+    assert first["messages"][1] == recovery["messages"][1]
+    base, sent = first["messages"][0]["content"], recovery["messages"][0]["content"]
+    assert sent.startswith(base) and "Recovery:" not in base
+    assert json.loads(sent.rsplit("\n", 1)[1]) == [{"sid": 0, "id": 0, "src": "u", "received_out": ""}]
 
 
 @pytest.mark.parametrize("src", ["book...'.", 'a"b\\c', "a\nb", "e\u0301", "thân", "book\t."])

@@ -59,6 +59,7 @@ from mlnorm.backends.llm.parsing import (
 )
 from mlnorm.backends.llm.prompts import (
     TOKEN_B64_PROTOCOL,
+    TOKEN_BLANK_OUT_RECOVERY_VERSION,
     TOKEN_PROMPT_VERSION,
     TOKEN_PROTOCOL,
     TOKEN_SRC_B64_RECOVERY_VERSION,
@@ -71,6 +72,7 @@ from mlnorm.backends.llm.prompts import (
     _format_extra_rules,
     _format_token_slot_request,
     _token_slot_b64_system_prompt,
+    _token_blank_out_recovery_note,
     _token_slot_system_prompt,
     _token_src_b64_recovery_note,
     _token_src_recovery_note,
@@ -227,6 +229,11 @@ class _PlannedRequest:
     # Base64 recovery (TOKEN_SRC_B64_RECOVERY_VERSION): targets carry src_b64
     # and the reply echoes it instead of src.
     src_b64: bool = False
+    # After a blank "out" (TOKEN_BLANK_OUT_RECOVERY_VERSION): the rejected
+    # targets ({"sid", "id", "src", "received_out"}) and the note appended to
+    # the system prompt for this attempt (empty for every first request).
+    blank_outs: tuple = ()
+    blank_out_note: str = ""
     # The system prompt actually sent, when it is not the run's base prompt
     # (a recovery note, or the Base64 variant); "" for the base prompt.
     system_prompt: str = ""
@@ -1259,25 +1266,28 @@ class LlmBackend(Backend):
                 rejection: Optional[BaseException] = after
                 n = 0
                 while n <= limit:
-                    # The note always describes the latest rejection only.
+                    # The notes always describe the latest rejection only.
                     mismatches = self._src_mismatch_rows(rejection, request.expected)
+                    blanks = self._blank_out_rows(rejection, request.expected)
                     # Once a quote-holding src was echoed wrongly, this request
                     # recovers with src_b64 (the schema cannot pin such a src).
                     use_src_b64 = (use_src_b64 or request.src_b64
                                    or self._needs_src_b64(rejection, request.expected))
                     if ((bind_targets and not request.bind_targets)
                             or mismatches != request.src_mismatches
+                            or blanks != request.blank_outs
                             or use_src_b64 != request.src_b64):
                         try:
                             bound = self._prepare_request(
                                 request.units, sentences, system, provider, budget,
                                 bind_targets=bind_targets or request.bind_targets,
                                 src_mismatches=mismatches, use_src_b64=use_src_b64,
+                                blank_outs=blanks,
                             )
                             if not bound.fits:
                                 raise TokenBudgetError(
                                     "llm: recovery request (target-bound schema / "
-                                    "src-recovery note) does not fit: "
+                                    "src-recovery / blank-out note) does not fit: "
                                     + self._describe_oversized(bound, budget))
                         except (TokenTargetSchemaLimitError, TokenBudgetError) as exc:
                             # Split only the existing units, with bound schemas
@@ -1300,10 +1310,14 @@ class LlmBackend(Backend):
                                     f" + {TOKEN_SRC_B64_RECOVERY_VERSION if request.src_b64 else TOKEN_SRC_RECOVERY_VERSION}"
                                     f" ({len(mismatches)} src mismatch(es))"
                                     if mismatches or request.src_b64 else "",
-                                    ", ".join(faults.target_binding_faults)
+                                    (", ".join(faults.target_binding_faults) or "a non-address fault")
                                     if isinstance(faults, TokenSlotProtocolError)
                                     else "an earlier src/address fault",
                                     f" ({unbound} src not enum-bound)" if unbound else "")
+                        if request.blank_outs:
+                            logger.info("llm: recovery for %s names %d blank out(s) (%s)",
+                                        request.where(), len(request.blank_outs),
+                                        TOKEN_BLANK_OUT_RECOVERY_VERSION)
                     final = n == limit
                     exhausted = ("split" if splittable else "raised" if strict
                                  else "fallback copies")
@@ -1325,6 +1339,11 @@ class LlmBackend(Backend):
                         **({"faults": list(last.target_binding_faults)}
                            if isinstance(last, TokenSlotProtocolError) else {}),
                         **({"beyond_recovery_retries": extra} if n > retries else {})}
+                    if request.blank_outs:
+                        # Why this attempt carries the blank-out note: the
+                        # addresses it names (a split child: its own only).
+                        why = {**(why or {}), "blank_outs": [
+                            [r["sid"], r["id"]] for r in request.blank_outs]}
                     try:
                         by_unit, score = self._request_token_slots(
                             request, system, use_logprobs, strict,
@@ -1619,6 +1638,7 @@ class LlmBackend(Backend):
         bind_targets: bool = False,
         src_mismatches: Sequence[dict] = (),
         use_src_b64: bool = False,
+        blank_outs: Sequence[dict] = (),
     ) -> _PlannedRequest:
         """
         Render one request and measure it against *budget*.
@@ -1631,6 +1651,12 @@ class LlmBackend(Backend):
         ``src_b64`` next to its ``src``, sends the Base64 variant of the
         system prompt and its note, the Base64 protocol id and the
         (sid, id, src_b64)-bound schema, and expects src_b64 in the reply.
+
+        *blank_outs* (a recovery attempt only) adds the blank-out note after
+        any src note, naming the targets whose "out" the latest rejected reply
+        left blank. Like the src note it is counted here, named in
+        ``request_format`` and part of the cache key through the system text;
+        the user message and the schema are unchanged by it.
         """
         if use_src_b64:
             recovery_note = _token_src_b64_recovery_note(list(src_mismatches))
@@ -1638,6 +1664,9 @@ class LlmBackend(Backend):
         else:
             recovery_note = _token_src_recovery_note(list(src_mismatches)) if src_mismatches else ""
             sent_system = system + recovery_note
+        blank_out_note = (_token_blank_out_recovery_note(
+            list(blank_outs), allow_deletion=self.cfg.allow_deletion) if blank_outs else "")
+        sent_system += blank_out_note
         expected: dict[SlotAddress, str] = {}
         payload: list[dict] = []
         for u in units:
@@ -1668,6 +1697,10 @@ class LlmBackend(Backend):
             request_format += (
                 f"; {TOKEN_SRC_RECOVERY_VERSION} sha256:"
                 f"{hashlib.sha256(recovery_note.encode('utf-8')).hexdigest()[:16]}")
+        if blank_out_note:
+            request_format += (
+                f"; {TOKEN_BLANK_OUT_RECOVERY_VERSION} sha256:"
+                f"{hashlib.sha256(blank_out_note.encode('utf-8')).hexdigest()[:16]}")
         if response_format is not None:
             # The schema travels with the request and is processed with the
             # prompt: bound its size the same way (UTF-8 bytes, not a count).
@@ -1693,6 +1726,8 @@ class LlmBackend(Backend):
             src_mismatches=tuple(src_mismatches),
             recovery_note=recovery_note,
             src_b64=use_src_b64,
+            blank_outs=tuple(blank_outs),
+            blank_out_note=blank_out_note,
             system_prompt=sent_system if sent_system != system else "",
         )
 
@@ -1714,6 +1749,22 @@ class LlmBackend(Backend):
              f"expected_{field}": src_b64(expected[(sid, slot)]) if b64 else expected[(sid, slot)],
              f"received_{field}": exc.received_src.get((sid, slot))}
             for sid, slot in exc.src_mismatches if (sid, slot) in expected)
+
+    @staticmethod
+    def _blank_out_rows(exc: Optional[BaseException],
+                        expected: Mapping[SlotAddress, str]) -> tuple:
+        """
+        The validator's blank outs that belong to *expected*, as
+        ``{"sid", "id", "src", "received_out"}`` rows — from its structured
+        fields (every blank, in reply order), never from the message text.
+        Empty for any other rejection, and for the targets of another request.
+        """
+        if not isinstance(exc, TokenSlotProtocolError):
+            return ()
+        return tuple(
+            {"sid": sid, "id": slot, "src": expected[(sid, slot)],
+             "received_out": exc.received_out.get((sid, slot))}
+            for sid, slot in exc.blank_outs if (sid, slot) in expected)
 
     def _specialized_recovery(self, exc: Optional[BaseException],
                               request: _PlannedRequest) -> Optional[str]:
@@ -2058,12 +2109,20 @@ class LlmBackend(Backend):
                       "src_recovery": (TOKEN_SRC_RECOVERY_VERSION
                                        if request.recovery_note and not request.src_b64 else None),
                       "src_b64_recovery": (TOKEN_SRC_B64_RECOVERY_VERSION
-                                           if request.src_b64 else None)},
+                                           if request.src_b64 else None),
+                      # Only on an attempt that carries the blank-out note:
+                      # every other request is traced exactly as before.
+                      **({"blank_out_recovery": TOKEN_BLANK_OUT_RECOVERY_VERSION}
+                         if request.blank_outs else {})},
             **({"src_recovery": {"version": TOKEN_SRC_B64_RECOVERY_VERSION if request.src_b64
                                  else TOKEN_SRC_RECOVERY_VERSION,
                                  "reply_field": request.src_field,
                                  "mismatches": list(request.src_mismatches)}}
                if request.recovery_note else {}),
+            **({"blank_out_recovery": {"version": TOKEN_BLANK_OUT_RECOVERY_VERSION,
+                                       "allow_deletion": self.cfg.allow_deletion,
+                                       "targets": list(request.blank_outs)}}
+               if request.blank_outs else {}),
             request_format=request.request_format,
             system=system, user=request.user_prompt,
             response_format=request.response_format,
@@ -2157,6 +2216,8 @@ class LlmBackend(Backend):
             "parse", request_id=request_id, outcome=outcome,
             consequence=consequence, cache=cache,
             error=None if error is None else describe_exception(error),
+            **({"blank_outs": [{"sid": a[0], "id": a[1]} for a in error.blank_outs]}
+               if isinstance(error, TokenSlotProtocolError) and error.blank_outs else {}),
             json_readable=observed.get("json_readable"),
             slots=slots,
             extra_items=[{"sid": a[0], "id": a[1], "items": v}

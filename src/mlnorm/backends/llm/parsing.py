@@ -156,7 +156,9 @@ class TokenSlotProtocolError(BackendContractError):
     def __init__(self, message: str, *, src_mismatches: tuple[SlotAddress, ...] = (),
                  address_errors: tuple[str, ...] = (),
                  received_src: Optional[Mapping[SlotAddress, object]] = None,
-                 src_field: str = "src"):
+                 src_field: str = "src",
+                 blank_outs: tuple[SlotAddress, ...] = (),
+                 received_out: Optional[Mapping[SlotAddress, object]] = None):
         super().__init__(message)
         # Recovery must use parser facts, not match words in an error message
         # (which also includes arbitrary corpus/model text).
@@ -170,6 +172,13 @@ class TokenSlotProtocolError(BackendContractError):
         # Address/coverage faults found: "unknown" (sid/id not a target),
         # "duplicate" (a target answered twice), "missing" (a target unanswered).
         self.address_errors = address_errors
+        # Targets whose item had a valid address and src but an "out" string
+        # that is empty after stripping whitespace (never a deletion), in
+        # reply order, each listed once; received_out holds the exact string
+        # each of those items wrote. Every one is listed, not only those the
+        # message shows. Not a target-binding fault: identity was correct.
+        self.blank_outs = tuple(blank_outs)
+        self.received_out = dict(received_out or {})
 
     @property
     def target_binding_faults(self) -> tuple[str, ...]:
@@ -254,6 +263,8 @@ def _parse_token_slot_response(
     src_mismatches: list[SlotAddress] = []
     received_src: dict[SlotAddress, object] = {}
     address_errors: set[str] = set()
+    blank_outs: list[SlotAddress] = []
+    received_out: dict[SlotAddress, object] = {}
 
     def reject(problems: list[str]) -> TokenSlotProtocolError:
         shown = "; ".join(problems[:_MAX_REPORTED_PROBLEMS])
@@ -268,6 +279,8 @@ def _parse_token_slot_response(
             address_errors=tuple(sorted(address_errors)),
             received_src=received_src,
             src_field=src_field,
+            blank_outs=tuple(blank_outs),
+            received_out=received_out,
         )
 
     if observed is not None:
@@ -388,6 +401,8 @@ def _parse_token_slot_response(
                     "stripped": stripped != out, "nfc": value != stripped,
                 }
             if not value:
+                blank_outs.append(address)
+                received_out[address] = out
                 problems.append(
                     f"{where(address)} has a blank 'out'; an empty string is "
                     f"not a deletion"

@@ -167,15 +167,19 @@ def version_transitions() -> dict:
     without either may continue under exactly that version. Both decide only
     how a rejected reply is retried; every accepted reply still passed the
     same validator. ``recovery_schedule`` (``token-slots-recovery-schedule/1``)
-    likewise only adds one recovery attempt in a narrow case. Nothing else is
-    relaxed.
+    likewise only adds one recovery attempt in a narrow case, and
+    ``blank_out_recovery`` (``token-slots-blank-out-recovery/1``) only adds a
+    note to the recovery attempt after a blank "out" (before it, that attempt
+    resent the request unchanged). Nothing else is relaxed.
     """
     from mlnorm.backends.llm.prompts import (
-        TOKEN_RECOVERY_SCHEDULE_VERSION, TOKEN_SRC_B64_RECOVERY_VERSION, TOKEN_SRC_RECOVERY_VERSION,
+        TOKEN_BLANK_OUT_RECOVERY_VERSION, TOKEN_RECOVERY_SCHEDULE_VERSION,
+        TOKEN_SRC_B64_RECOVERY_VERSION, TOKEN_SRC_RECOVERY_VERSION,
     )
     return {"src_recovery": (None, TOKEN_SRC_RECOVERY_VERSION),
             "src_b64_recovery": (None, TOKEN_SRC_B64_RECOVERY_VERSION),
-            "recovery_schedule": (None, TOKEN_RECOVERY_SCHEDULE_VERSION)}
+            "recovery_schedule": (None, TOKEN_RECOVERY_SCHEDULE_VERSION),
+            "blank_out_recovery": (None, TOKEN_BLANK_OUT_RECOVERY_VERSION)}
 
 
 def _versions(binding: Any) -> Optional[dict]:
@@ -319,7 +323,8 @@ def _llm_versions() -> dict:
     )
     from mlnorm.backends.llm.prompts import TOKEN_PROMPT_VERSION, TOKEN_PROTOCOL
     from mlnorm.backends.llm.prompts import (
-        TOKEN_RECOVERY_SCHEDULE_VERSION, TOKEN_SRC_B64_RECOVERY_VERSION, TOKEN_SRC_RECOVERY_VERSION,
+        TOKEN_BLANK_OUT_RECOVERY_VERSION, TOKEN_RECOVERY_SCHEDULE_VERSION,
+        TOKEN_SRC_B64_RECOVERY_VERSION, TOKEN_SRC_RECOVERY_VERSION,
     )
     return {
         "prompt": TOKEN_PROMPT_VERSION, "protocol": TOKEN_PROTOCOL,
@@ -327,6 +332,7 @@ def _llm_versions() -> dict:
         "src_recovery": TOKEN_SRC_RECOVERY_VERSION,
         "src_b64_recovery": TOKEN_SRC_B64_RECOVERY_VERSION,
         "recovery_schedule": TOKEN_RECOVERY_SCHEDULE_VERSION,
+        "blank_out_recovery": TOKEN_BLANK_OUT_RECOVERY_VERSION,
     }
 
 
