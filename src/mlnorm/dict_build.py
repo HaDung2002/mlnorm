@@ -282,6 +282,9 @@ def build_dict_from_config(
             include_held_out: false
           wortschatz:
             enabled: true
+            # Without a directory (or paths), an installed copy of the managed
+            # resource is looked up; none is downloaded by this release.
+            wortschatz_dir: "path/to/wortschatz"
           user_lexicon:
             enabled: false
             paths:

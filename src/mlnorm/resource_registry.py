@@ -17,6 +17,9 @@ Three modes control whether runtime code may access the network:
 
 The active policy is read from the ``MLNORM_NETWORK_POLICY`` environment
 variable.  Invalid values raise ``ValueError`` (fail-closed).
+
+Whatever the policy, the managed data resources are downloaded only by a
+release that provides them (``MANAGED_DATA_RESOURCES_PROVIDED``).
 """
 
 from __future__ import annotations
@@ -118,6 +121,68 @@ def check_remote_api_allowed(provider_name: str = "remote API") -> None:
 RESOURCE_REPO_ID = "hadung1802/mlnorm-resources"
 RESOURCE_REPO_TYPE = "dataset"
 RESOURCE_REPO_REVISION = "a2a055bbeba481599d9014528109d018490a0de7"
+
+# Whether this release provides the managed data resources
+# (KNOWN_DATA_RESOURCES) from RESOURCE_REPO_ID. While False, mlnorm downloads
+# none of them: not on an explicit request (``mlnorm download --resource`` or
+# ``--all``, download_resource(), download_all()) and not when a lookup finds
+# no local copy. A copy already in MLNORM_RESOURCES_DIR or in the Hugging Face
+# cache is still read. The revision above stays pinned so that the records of
+# earlier runs keep naming what they used; it has not been accepted for
+# distribution. UFAL checkpoints and tokenizers are not data resources and are
+# not affected. Set this to True only together with a new, accepted
+# RESOURCE_REPO_REVISION.
+MANAGED_DATA_RESOURCES_PROVIDED = False
+
+
+class ManagedResourcesUnavailableError(RuntimeError):
+    """A managed data resource was requested from a release that provides none."""
+
+
+# What to use instead of each managed data resource.
+_OWN_FILES_HINT: dict[str, str] = {
+    "normdict": (
+        "build a dictionary with 'mlnorm dict-build' and select it with "
+        "normdict_paths or normdict_dir in the mfr backend configuration"
+    ),
+    "wortschatz": "pass your own word-frequency files to dict-build with --wortschatz-dir",
+    "hunspell": "pass your own .dic word lists to dict-build with --hunspell-dir",
+    "dict": "pass your own JSONL files to dict-build with --llm-dict-dir or --llm-dict",
+    "multilexnorm++": "pass your own .norm files to dict-build with --data-dir or --train",
+}
+
+
+def managed_resources_provided() -> bool:
+    """True when this release provides the managed data resources for download."""
+    return MANAGED_DATA_RESOURCES_PROVIDED
+
+
+def managed_resources_unavailable_message(name: Optional[str] = None) -> str:
+    """Why nothing was downloaded, and what to use instead."""
+    if name is not None:
+        what = f"the managed data resource {name!r}"
+        instead = _OWN_FILES_HINT.get(name, "use your own files")
+    else:
+        what = "the managed data resources"
+        instead = (
+            "for the mfr backend, " + _OWN_FILES_HINT["normdict"] + "; for "
+            "dict-build vocabulary, pass --wortschatz-dir, --hunspell-dir or "
+            "--llm-dict-dir"
+        )
+    return (
+        f"This mlnorm release does not provide {what} of {RESOURCE_REPO_ID}, "
+        f"and nothing was downloaded; managed resources are planned for a "
+        f"later release. "
+        f"Instead, {instead}. A copy already in MLNORM_RESOURCES_DIR or the "
+        f"Hugging Face cache is still used."
+    )
+
+
+def check_managed_resources_provided(name: Optional[str] = None) -> None:
+    """Raise :class:`ManagedResourcesUnavailableError` unless the release provides them."""
+    if not managed_resources_provided():
+        raise ManagedResourcesUnavailableError(managed_resources_unavailable_message(name))
+
 
 # Base tokenizer — pinned to exact commit hash
 TOKENIZER_REPO_ID = "google/byt5-small"
@@ -234,7 +299,9 @@ def get_all_model_artifacts() -> dict[str, ResourceArtifact]:
         source_url=f"https://huggingface.co/{TOKENIZER_REPO_ID}",
     )
 
-    # UFAL models
+    # UFAL models. The model cards of the twelve ufal/ checkpoints declare
+    # ``license: apache-2.0`` at the pinned revisions (checked 10/12/2026).
+    # The fine-tuned checkpoints have no model card or license yet.
     for repo_id, revision in UFAL_MODEL_REVISIONS.items():
         lang = repo_id.rsplit("-", 1)[-1]
         artifact_id = f"ufal.model.{lang}"
@@ -243,7 +310,7 @@ def get_all_model_artifacts() -> dict[str, ResourceArtifact]:
             repo_id=repo_id,
             repo_type="model",
             revision=revision,
-            license="cc-by-nc-sa-4.0" if repo_id.startswith("ufal/") else "NOASSERTION",
+            license="Apache-2.0" if repo_id.startswith("ufal/") else "NOASSERTION",
             source_url=f"https://huggingface.co/{repo_id}",
         )
 

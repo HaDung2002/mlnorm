@@ -21,8 +21,10 @@ def _add_dict_build_args(parser: argparse.ArgumentParser) -> None:
                              "wortschatz with --wortschatz-dir, user_lexicon "
                              "with --user-lexicon, hunspell with --hunspell-dir, "
                              "llm_generated with --llm-dict-dir/--llm-dict. A "
-                             "source named here without its directory uses the "
-                             "installed resource (see mlnorm download).")
+                             "source named here without its directory uses an "
+                             "already installed copy of the managed resource; "
+                             "this release provides none for download, so pass "
+                             "the directory.")
     parser.add_argument("--config", type=str, default=None,
                         help="Path to YAML config file for source settings; "
                              "used instead of the source flags. Each source's "
@@ -155,6 +157,12 @@ def _run_dict_build(args: argparse.Namespace) -> None:
         except (ContaminatedArtifactError, MaskedDataError, TypeError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             sys.exit(1)
+        except (OSError, UnicodeError) as exc:
+            # A source without its files: a missing path, or a vocabulary
+            # source whose resource is not installed (none is downloaded).
+            print(f"error: {args.lang}: could not read a source: {exc}",
+                  file=sys.stderr)
+            sys.exit(1)
         _save_dict(nd, args)
         return
 
@@ -173,8 +181,8 @@ def _run_dict_build(args: argparse.Namespace) -> None:
 
     # Which sources: the ones named in --sources, else the ones whose input
     # was given. No source is added on its own: a vocabulary source without a
-    # directory looks up — and under the "auto" network policy downloads — an
-    # installed resource the caller did not ask for.
+    # directory looks up an installed resource the caller did not ask for (and
+    # downloads it in a release that provides the managed resources).
     known = list_source_names()
     if args.sources:
         requested = [s.strip() for s in args.sources.split(",") if s.strip()]
@@ -364,8 +372,8 @@ def _make_source(cls, kwargs: dict, name: str, flag: str):
     try:
         return cls(**kwargs)
     except OSError as exc:
-        print(f"error: source '{name}' is not available: {exc}. Pass {flag} "
-              f"to use your own files.", file=sys.stderr)
+        print(f"error: source '{name}' is not available: {str(exc).rstrip('.')}. "
+              f"Pass {flag} to use your own files.", file=sys.stderr)
         sys.exit(2)
 
 

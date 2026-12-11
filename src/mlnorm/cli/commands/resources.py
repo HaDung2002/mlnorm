@@ -46,8 +46,14 @@ def _run_resources(args: argparse.Namespace) -> None:
 
 def _run_list(args: argparse.Namespace) -> None:
     from mlnorm.resource_manager import list_resources
+    from mlnorm.resource_registry import managed_resources_provided
 
     entries = list_resources()
+    if not managed_resources_provided():
+        # On stderr, so that --json output stays parseable.
+        print("note: this release does not provide the managed data resources; "
+              "'mlnorm download' does not fetch them. A copy already installed "
+              "is listed below and used.", file=sys.stderr)
 
     if getattr(args, "json_output", False):
         print(json.dumps(entries, indent=2))
@@ -221,11 +227,20 @@ def _locate_model_in_cache(repo_id: str, expected_revision: str):
 def _run_lock(args: argparse.Namespace) -> None:
     from pathlib import Path
 
-    from mlnorm.resource_registry import Lockfile, DEFAULT_LOCKFILE_NAME
+    from mlnorm.resource_registry import (
+        DEFAULT_LOCKFILE_NAME, KNOWN_DATA_RESOURCES, RESOURCE_REPO_REVISION,
+        Lockfile, managed_resources_provided,
+    )
 
     lockfile = Lockfile.generate()
     output_path = Path(args.output) if args.output else Path(DEFAULT_LOCKFILE_NAME)
     lockfile.save(output_path)
+    if not managed_resources_provided():
+        # The entries stay (the lockfile format is unchanged); say what they are.
+        print(f"note: this release does not provide the managed data resources "
+              f"({', '.join(KNOWN_DATA_RESOURCES)}); their entries only record "
+              f"the pinned revision {RESOURCE_REPO_REVISION[:7]}, and "
+              f"'mlnorm download' does not fetch them.", file=sys.stderr)
     print(f"Lockfile written to: {output_path}")
     print(f"  {len(lockfile.resources)} resource entries")
     print(f"  Digest: {lockfile.digest()}")

@@ -548,7 +548,8 @@ class TestMissingDictionaryMessage:
             MfrBackend().predict([[_make_token("u")]], "en", PredictOptions())
         message = str(exc.value)
         assert "normdict_paths" in message and "--sources multilexnorm" in message
-        assert "mlnorm download --resource normdict" in message
+        # This release provides no managed dictionaries: none is offered.
+        assert "mlnorm download" not in message and "later release" in message
 
         # Run the suggested command as written, on a self-written .norm file.
         command = re.search(r"(mlnorm dict-build .*?\.normdict\.json)", message).group(1)

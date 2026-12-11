@@ -20,7 +20,8 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-# Default resource paths — resolved via resource_manager (downloads on demand).
+# Default resource paths — resolved via resource_manager: an installed copy,
+# or a download in a release that provides the managed resources.
 def _get_dict_dir() -> Path:
     from mlnorm.resource_manager import get_resource_dir
     return get_resource_dir("dict")
@@ -106,8 +107,8 @@ class DictValidator:
                 candidate = _get_dict_dir() / f"{self.lang}.jsonl"
                 if candidate.exists():
                     path = str(candidate)
-            except (FileNotFoundError, ImportError):
-                pass
+            except (FileNotFoundError, ImportError) as exc:
+                logger.info("DictValidator(%s): %s", self.lang, exc)
         if path is None or not Path(path).exists():
             logger.info("DictValidator(%s): no dict file found, using freq-only mode.", self.lang)
             return
@@ -138,8 +139,8 @@ class DictValidator:
                     candidates = list(lang_dir.glob("*-words.txt"))
                     if candidates:
                         path = str(candidates[0])
-            except (FileNotFoundError, ImportError):
-                pass
+            except (FileNotFoundError, ImportError) as exc:
+                logger.info("DictValidator(%s): %s", self.lang, exc)
         if path is None or not Path(path).exists():
             logger.info("DictValidator(%s): no freq file found, using dict-only mode.", self.lang)
             return
@@ -281,6 +282,11 @@ def load_dict_validator(
         oov_penalty=oov_penalty,
     )
     if not validator.is_available:
-        logger.info("DictValidator(%s): no resources available, skipping.", lang)
+        # Asked for, yet off: say so, and how to supply the files.
+        logger.warning(
+            "DictValidator(%s): no dictionary or frequency file found, so "
+            "dictionary validation is off. Pass your own files with dict_path "
+            "and/or freq_path (CLI: --dict-path/--freq-path).", lang,
+        )
         return None
     return validator

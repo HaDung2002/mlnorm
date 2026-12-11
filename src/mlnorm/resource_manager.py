@@ -13,12 +13,21 @@ Network policy is controlled by ``MLNORM_NETWORK_POLICY``:
     is the only entry-point that may fetch from the Hub.
   - ``offline``: no network access at all.
 
+Availability: a release that does not provide the managed data resources
+(``MANAGED_DATA_RESOURCES_PROVIDED`` in :mod:`mlnorm.resource_registry` is
+False, as in this one) downloads none of them under any policy.
+:func:`download_resource` and :func:`download_all` raise
+:class:`~mlnorm.resource_registry.ManagedResourcesUnavailableError` before
+any network access, and :func:`get_resource_dir` raises ``FileNotFoundError``
+when no local copy exists. A copy already in ``MLNORM_RESOURCES_DIR`` or the
+Hugging Face cache is still found and used.
+
 Python API::
 
     from mlnorm.resource_manager import get_resource_dir, download_resource
 
-    normdict_dir = get_resource_dir("normdict")      # auto-downloads
-    download_resource("dict", force=True)             # force re-download
+    normdict_dir = get_resource_dir("normdict")      # local copy, or download
+    download_resource("normdict", force=True)         # force re-download
     download_all()                                    # fetch everything
 
 CLI::
@@ -41,8 +50,11 @@ from mlnorm.resource_registry import (
     RESOURCE_REPO_TYPE,
     NetworkPolicy,
     check_download_allowed,
+    check_managed_resources_provided,
     get_current_manifest,
     get_network_policy,
+    managed_resources_provided,
+    managed_resources_unavailable_message,
     requires_local_only,
 )
 
@@ -119,9 +131,12 @@ def download_resource(
         Path to the downloaded resource subdirectory.
 
     Raises:
+        ManagedResourcesUnavailableError: If this release does not provide
+            the managed data resources; nothing is downloaded.
         RuntimeError: If network policy is ``offline``.
     """
     _validate_resource_name(name)
+    check_managed_resources_provided(name)
     check_download_allowed()
     hf = _ensure_huggingface_hub()
 
@@ -174,7 +189,12 @@ def download_all(
 
     Returns:
         Mapping of resource name → local path.
+
+    Raises:
+        ManagedResourcesUnavailableError: If this release does not provide
+            the managed data resources; nothing is downloaded.
     """
+    check_managed_resources_provided()
     check_download_allowed()
     hf = _ensure_huggingface_hub()
 
@@ -284,7 +304,9 @@ def get_resource_dir(
     This is the main entry-point for other mlnorm modules that need
     resource files.  Respects the active network policy: in ``explicit``
     or ``offline`` mode, auto-download is disabled regardless of the
-    *auto_download* parameter.
+    *auto_download* parameter. A release that does not provide the managed
+    data resources never downloads one either: only a local copy is
+    returned.
 
     Args:
         name: Resource name (e.g. ``"normdict"``).
@@ -314,17 +336,19 @@ def get_resource_dir(
 
     # In explicit/offline mode, never auto-download at runtime
     policy = get_network_policy()
+    provided = managed_resources_provided()
     if requires_local_only(policy):
+        hint = (f"Download it first with: mlnorm download --resource {name}"
+                if provided else managed_resources_unavailable_message(name))
         raise FileNotFoundError(
             f"Resource {name!r} is not installed and network policy is "
-            f"{policy.value!r}. Download it first with: mlnorm download --resource {name}"
+            f"{policy.value!r}. {hint}"
         )
 
-    if not auto_download:
-        raise FileNotFoundError(
-            f"Resource {name!r} is not installed. "
-            f"Download it with: mlnorm download --resource {name}"
-        )
+    if not auto_download or not provided:
+        hint = (f"Download it with: mlnorm download --resource {name}"
+                if provided else managed_resources_unavailable_message(name))
+        raise FileNotFoundError(f"Resource {name!r} is not installed. {hint}")
 
     return download_resource(name)
 

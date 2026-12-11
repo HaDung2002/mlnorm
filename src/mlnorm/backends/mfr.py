@@ -145,8 +145,12 @@ class MfrBackend(Backend):
         3. normdict_dir/{lang}.normdict.json
         4. table_dir/{lang}.normdict.json
         5. table_dir/mfr_{lang}.json
-        6. <downloaded resources>/normdict/{lang}.normdict.json
+        6. <installed resources>/normdict/{lang}.normdict.json
         7. <package>/tables/mfr_{lang}.json
+
+    Step 6 only reads a copy already installed (``MLNORM_RESOURCES_DIR`` or
+    the Hugging Face cache); the backend never downloads a dictionary. This
+    release provides no managed ``normdict`` resource, so pass your own.
 
     An explicitly configured path always wins over a bundled or downloaded
     resource, so pointing the backend at a rebuilt dictionary cannot be
@@ -272,6 +276,13 @@ class MfrBackend(Backend):
         if os.path.isfile(bundled):
             return "table", bundled
 
+        from mlnorm.resource_registry import managed_resources_provided
+        if managed_resources_provided():
+            managed = ("; or download the released dictionaries with: "
+                       "mlnorm download --resource normdict")
+        else:
+            managed = (". This release provides no ready-made dictionaries; "
+                       "they are planned for a later release.")
         raise FileNotFoundError(
             f"No MFR table or NormDict found for language '{lang}'. Point the "
             f"backend at your own dictionary with normdict_paths or "
@@ -279,8 +290,7 @@ class MfrBackend(Backend):
             f"build one from annotated .norm data with: mlnorm dict-build "
             f"--lang {lang} --sources multilexnorm --train /path/to/train.norm "
             f"--output {lang}.normdict.json (or --data-dir DIR holding "
-            f"{lang}/train.norm); or download the released dictionaries with: "
-            f"mlnorm download --resource normdict"
+            f"{lang}/train.norm){managed}"
         )
 
     def _resolve_table_path(self, lang: str) -> str:

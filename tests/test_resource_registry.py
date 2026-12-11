@@ -247,6 +247,15 @@ class TestResourceArtifacts:
             lang = repo_id.rsplit("-", 1)[-1]
             assert f"ufal.model.{lang}" in artifacts
 
+    def test_model_licenses_follow_the_model_cards(self):
+        """The twelve ufal/ cards declare apache-2.0 at the pinned revisions;
+        the fine-tuned checkpoints declare none."""
+        licenses = {a.repo_id: a.license for a in get_all_model_artifacts().values()}
+        ufal = {r: l for r, l in licenses.items() if r.startswith("ufal/")}
+        finetuned = {r: l for r, l in licenses.items() if r.startswith("hadung1802/")}
+        assert len(ufal) == 12 and set(ufal.values()) == {"Apache-2.0"}
+        assert len(finetuned) == 5 and set(finetuned.values()) == {"NOASSERTION"}
+
     def test_artifact_has_source_url(self):
         artifacts = get_all_model_artifacts()
         for aid, artifact in artifacts.items():

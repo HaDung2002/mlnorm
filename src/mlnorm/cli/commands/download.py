@@ -1,4 +1,4 @@
-"""download subcommand — download resources from HuggingFace Hub."""
+"""download subcommand — download UFAL checkpoints or managed resources from the Hugging Face Hub."""
 
 from __future__ import annotations
 
@@ -8,15 +8,22 @@ from typing import Optional
 
 
 def _add_download_args(parser: argparse.ArgumentParser) -> None:
+    from mlnorm.resource_registry import managed_resources_provided
+
+    # The help states whether this release provides them.
+    unavailable = ("" if managed_resources_provided() else
+                   " Not provided by this release: the command says so, "
+                   "downloads nothing and exits with status 1; use your own "
+                   "files instead.")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument(
         "--resource", type=str, default=None,
-        help="Name of the data resource to download "
-             "(normdict, dict, hunspell, wortschatz, multilexnorm++)",
+        help="Name of the managed data resource to download "
+             "(normdict, dict, hunspell, wortschatz, multilexnorm++)." + unavailable,
     )
     group.add_argument(
         "--all", action="store_true", dest="all_resources",
-        help="Download all data resources",
+        help="Download all managed data resources." + unavailable,
     )
     group.add_argument(
         "--backend", type=str, default=None,
@@ -54,9 +61,22 @@ def _run_download(args: argparse.Namespace) -> None:
         _download_backend(args)
 
 
+def _require_provided(name: Optional[str] = None) -> None:
+    """Stop, before any download, when this release provides no managed data."""
+    from mlnorm.resource_registry import (
+        ManagedResourcesUnavailableError, check_managed_resources_provided,
+    )
+    try:
+        check_managed_resources_provided(name)
+    except ManagedResourcesUnavailableError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
 def _download_all_data(args: argparse.Namespace) -> None:
     from mlnorm.resource_manager import download_all
 
+    _require_provided()
     print("Downloading all data resources...")
     paths = download_all(force=args.force, cache_dir=args.cache_dir)
     for name, path in paths.items():
@@ -75,6 +95,7 @@ def _download_data_resource(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
         sys.exit(1)
+    _require_provided(name)
     print(f"Downloading '{name}'...")
     path = download_resource(name, force=args.force, cache_dir=args.cache_dir)
     print(f"  {name}: {path}")
