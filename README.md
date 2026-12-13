@@ -1,83 +1,141 @@
 # MLNorm — Multilingual Lexical Normalization Toolkit
 
-MLNorm turns raw user-generated text into normalized text — for example `u r late` → `you are late`. It supplies the tokenization front-end and the reconstruction back-end around a **pluggable normalization backend**: UFAL ByT5 models, a dictionary-lookup baseline (MFR), LLMs, or a cascade of these, behind one Python API and one CLI. Because tokenization and evaluation stay the same, backends can be compared on equal terms. Pre-tokenized data (one normalization per input token) is supported as well. Language profiles exist for 17 language varieties; their verification status is listed under [Language profiles](#language-profiles).
+MLNorm turns noisy user-generated text into its normalized form — for example `u r late` → `you are late` — for 17 language varieties. One Python API and one command-line tool (`mlnorm`) put three normalization backends behind the same tokenization, reconstruction and evaluation:
 
-MLNorm 0.1 is in development. Install it from a checkout of this repository.
+- **MFR** — dictionary lookup (most frequent replacement) with a dictionary you build from annotated data;
+- **UFAL** — ByT5 sequence-to-sequence models (the ÚFAL MultiLexNorm 2021 checkpoints, plus MLNorm's own checkpoints for five more languages);
+- **LLM** — a large language model behind an OpenAI-compatible API, answering one normalization per token slot.
 
-## Language profiles
+MLNorm normalizes raw text (a string, a batch, or a file with one text per line) as well as pre-tokenized data, where every input token gets exactly one output and record identity and order are kept. It can also score predictions against gold annotations.
 
-A profile sets the tokenizer and casing for a language and names the UFAL checkpoint used by default. A profile existing does not mean the language is verified end to end:
+MLNorm 0.1.0 is not yet published on PyPI. Install it from the source repository or from a built wheel ([Installation](#installation)).
 
-- **Declared** (the twelve original MultiLexNorm 2021 checkpoints, released by ÚFAL): mlnorm ships the input/output convention for the pinned revision, so the default API and CLI use it. The code-switched `iden` and `trde` were each checked on their own before being declared.
-- **Convention pending** (`ja`, `ko`, `th`): no convention is declared yet, so the UFAL backend refuses these checkpoints rather than guessing one.
-- **Explicit selection only** (`id`, `vi`): fine-tuned checkpoints with a declared convention whose support in 0.1 depends on verification and on their release terms. They are not used through the profile and not offered by `mlnorm download`; select one explicitly to try it, e.g. `model_map={"vi": "hadung1802/ufal-vi"}`.
+## Contents
 
-| Code | Language | Tokenizer | Lowercase | UFAL checkpoint | Status |
-|------|----------|-----------|-----------|-----------------|--------|
-| en | English | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-en` | Declared |
-| es | Spanish | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-es` | Declared |
-| hr | Croatian | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-hr` | Declared |
-| da | Danish | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-da` | Declared |
-| de | German | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-de` | Declared |
-| it | Italian | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-it` | Declared |
-| nl | Dutch | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-nl` | Declared |
-| sl | Slovenian | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-sl` | Declared |
-| sr | Serbian | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-sr` | Declared |
-| tr | Turkish | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-tr` | Declared |
-| iden | Indonesian-English | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-iden` | Declared |
-| trde | Turkish-German | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-trde` | Declared |
-| id | Indonesian | whitespace_social | No | [`hadung1802/ufal-id`](https://huggingface.co/hadung1802/ufal-id) | Explicit selection only |
-| vi | Vietnamese | whitespace_social | No | [`hadung1802/ufal-vi`](https://huggingface.co/hadung1802/ufal-vi) | Explicit selection only |
-| ja | Japanese | ja_sudachi | No | [`hadung1802/ufal-ja`](https://huggingface.co/hadung1802/ufal-ja) | Convention pending |
-| ko | Korean | ko_eojeol | No | [`hadung1802/ufal-ko`](https://huggingface.co/hadung1802/ufal-ko) | Convention pending |
-| th | Thai | thai_newmm | No | [`hadung1802/ufal-th`](https://huggingface.co/hadung1802/ufal-th) | Convention pending |
+- [What 0.1 supports](#what-01-supports)
+- [Installation](#installation)
+- [Quick start (offline, MFR)](#quick-start-offline-mfr)
+- [Raw text and pre-tokenized input](#raw-text-and-pre-tokenized-input)
+- [Backends](#backends): [MFR](#mfr) · [UFAL](#ufal) · [LLM](#llm)
+- [Evaluation](#evaluation)
+- [Network access and resources](#network-access-and-resources)
+- [Known limitations](#known-limitations)
+- [Notes for users of pre-release versions](#notes-for-users-of-pre-release-versions)
+- [Building dictionaries from a checkout (maintainers)](#building-dictionaries-from-a-checkout-maintainers)
+- [Running tests](#running-tests)
+- [License](#license) · [Third-party resources](#third-party-resources)
 
-The MFR and LLM backends use the same profiles for tokenization but not these checkpoints. Raw Japanese and Thai text needs a segmenter (`japanese` or `japanese-sudachi`, `thai` extras); pre-tokenized input does not.
+## What 0.1 supports
+
+| Backend | Status in 0.1 | Languages | What you provide |
+|---|---|---|---|
+| MFR | Supported | All 17 profiles | A normalization dictionary you build with `mlnorm dict-build` (none is shipped) |
+| UFAL | Supported | All 17 profiles: twelve by default, `id`, `vi`, `ja`, `ko`, `th` with explicit configuration ([UFAL](#ufal)) | The `ufal` extra; checkpoints are downloaded from the Hugging Face Hub |
+| LLM | Supported in **token mode** with the `openai` and `local` (OpenAI-compatible) providers | All 17 profiles | The `llm` extra, a model, an endpoint, an API key if needed, and the model's token limits |
+
+Every normalization names its language and its backend: there is no default backend and, unless you opt into detection, no language guessing.
+
+### Language profiles
+
+A profile sets the tokenizer and casing for a language and names its UFAL checkpoint. MFR and LLM use the same profiles for tokenization.
+
+| Code | Language | Tokenizer | Lowercase | UFAL checkpoint | UFAL in 0.1 |
+|------|----------|-----------|-----------|-----------------|-------------|
+| en | English | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-en` | Default |
+| es | Spanish | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-es` | Default |
+| hr | Croatian | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-hr` | Default |
+| da | Danish | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-da` | Default |
+| de | German | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-de` | Default |
+| it | Italian | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-it` | Default |
+| nl | Dutch | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-nl` | Default |
+| sl | Slovenian | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-sl` | Default |
+| sr | Serbian | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-sr` | Default |
+| tr | Turkish | whitespace_social | No | `ufal/byt5-small-multilexnorm2021-tr` | Default |
+| iden | Indonesian-English | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-iden` | Default |
+| trde | Turkish-German | whitespace_social | Yes | `ufal/byt5-small-multilexnorm2021-trde` | Default |
+| id | Indonesian | whitespace_social | No | [`hadung1802/ufal-id`](https://huggingface.co/hadung1802/ufal-id) | Select the checkpoint |
+| vi | Vietnamese | whitespace_social | No | [`hadung1802/ufal-vi`](https://huggingface.co/hadung1802/ufal-vi) | Select the checkpoint |
+| ja | Japanese | ja_sudachi | No | [`hadung1802/ufal-ja`](https://huggingface.co/hadung1802/ufal-ja) | Select the checkpoint and declare its convention |
+| ko | Korean | ko_eojeol | No | [`hadung1802/ufal-ko`](https://huggingface.co/hadung1802/ufal-ko) | Select the checkpoint and declare its convention |
+| th | Thai | thai_newmm | No | [`hadung1802/ufal-th`](https://huggingface.co/hadung1802/ufal-th) | Select the checkpoint and declare its convention |
+
+`iden` and `trde` are code-switched varieties: choose them explicitly, since nothing detects code-switching for you. Raw Japanese and Thai text needs a segmenter extra (`japanese` or `japanese-sudachi`, `thai`); pre-tokenized input does not.
+
+### Experimental
+
+Available, but not yet settled or validated:
+- the **cascade** backend, which chains backends by confidence thresholds that are not calibrated across backends;
+- language detection with `lang="auto"` / `--lang auto` (`auto` extra), which is unreliable on short, noisy or code-switched text;
+- `--enhance`, `--merge-repair` and `--casing restore` (Python: `enhance=`, `merge_repair=`, `casing="restore"`);
+- third-party backend plugins (entry-point group `mlnorm.backends`);
+- the `vlsp-txt` format of `normalize-dataset`.
+
+### Not supported in 0.1
+
+These remain in the code but are outside the supported scope of this release:
+- **LLM string mode and document context.** This covers `mode: string`, `--document`, `Normalizer.normalize_document` and `Normalizer.document_session`. When a request fails or a guard rejects its output, string mode falls back to another backend or to the unchanged input. Only a log message records this; the result itself does not mark the fallback.
+- **The `anthropic` and `huggingface` LLM providers and the `llm-huggingface` extra.** They have not been verified against the real SDKs.
+- **Dictionary validation in the UFAL backend.** This covers `--dict-validation`, `--dict-path`, `--freq-path`, `--lambda-freq` and `--oov-penalty`.
+- **Downloading managed data resources** (`mlnorm download --resource`/`--all`). See [Network access and resources](#network-access-and-resources).
+- **A public API for bulk UFAL processing.** For large files, use `mlnorm normalize-tokens` with `--checkpoint`.
+- **Russian, and Windows.**
 
 ## Installation
 
-From a checkout of this repository (Python 3.10–3.12):
+MLNorm 0.1 supports **Linux** with **Python 3.10–3.12**. macOS and Python 3.13 are untested; Windows is not supported (run checkpoints rely on POSIX file locking).
+
+From the source repository:
 
 ```bash
-python -m pip install .              # core: MFR and Cascade backends
-python -m pip install '.[ufal]'      # add extras as needed, e.g. the UFAL backend
+git clone https://github.com/HaDung2002/mlnorm.git
+cd mlnorm
+python -m pip install .             # core: the MFR backend
+python -m pip install '.[ufal]'     # add extras as needed, e.g. the UFAL backend
 ```
 
-The core package depends only on `huggingface_hub` and runs the MFR and Cascade backends. Every `Normalizer` and normalization command names its language and backend explicitly (`lang=`/`backend=`, `--lang`/`--backend`); there is no default backend. The UFAL backend needs the `ufal` extra. Optional extras:
+From a built wheel (for example one attached to a release):
 
-| Extra | Adds |
-|-------|------|
-| `ufal` | UFAL ByT5 backend (PyTorch, Transformers) |
-| `llm` | LLM backend for OpenAI-compatible APIs, with PyYAML for `--backend-config` |
-| `llm-huggingface` | LLM backend running Hugging Face models in-process, with PyYAML for `--backend-config` |
-| `auto` | Language detection for `lang="auto"` (langdetect) |
-| `yaml` | YAML configuration files (`--backend-config`, `dict-build --config`) without an LLM extra |
-| `eval` | sacrebleu chrF in evaluation |
-| `thai`, `japanese`, `japanese-sudachi` | Segmenters for raw Thai and Japanese text |
-| `all` | `ufal`, `llm`, `auto`, `thai`, `japanese`, plus accelerate |
-| `dev` | pytest, pytest-cov, jsonschema, sacrebleu |
+```bash
+python -m pip install ./mlnorm-0.1.0-py3-none-any.whl
+python -m pip install './mlnorm-0.1.0-py3-none-any.whl[llm]'
+```
 
-`Normalizer.check_requirements()`, run automatically by `mlnorm normalize`, names any missing extra before work starts.
+The core package depends only on `huggingface_hub`. Extras:
 
-**Upgrading code that relied on the old UFAL default.** Earlier versions used the UFAL backend when none was named. Name it now: `Normalizer("en")` becomes `Normalizer("en", backend="ufal")`, and CLI commands such as `mlnorm normalize --lang en --input posts.txt` gain `--backend ufal`.
+| Extra | Adds | Status |
+|-------|------|--------|
+| `ufal` | UFAL backend (PyTorch, Transformers, safetensors) | Supported |
+| `llm` | LLM backend for OpenAI-compatible APIs (OpenAI SDK), with PyYAML for `--backend-config` | Supported |
+| `yaml` | PyYAML for `--backend-config` and `dict-build --config` without an LLM extra | Supported |
+| `eval` | sacrebleu, for chrF in `evaluate --mode string` | Supported |
+| `thai`, `japanese`, `japanese-sudachi` | Segmenters for raw Thai and Japanese text | Supported for installation; see [Known limitations](#known-limitations) |
+| `auto` | langdetect, for `lang="auto"` | Experimental |
+| `llm-huggingface` | In-process Hugging Face models for the LLM backend | Not supported in 0.1 |
+| `all` | `ufal`, `llm`, `auto`, `thai`, `japanese`, plus accelerate | — |
+| `dev` | pytest, pytest-cov, jsonschema, sacrebleu (for running the tests) | — |
 
-**Upgrading LLM configurations.** The LLM backend now needs `provider` and `model` in its configuration and runs in token mode unless `mode: string` is set, so its limits (`context_window_tokens`, `max_output_tokens`) are required too, except with the `huggingface` provider. A `normalize-tokens` checkpoint written with a configuration that left out `mode` recorded `mode: string` and does not resume under the new default; add `mode: string` to that configuration to resume it (`normalize-tokens` uses the token protocol either way), or start a new run with a new checkpoint path.
+On Linux, the default PyTorch build from PyPI includes CUDA libraries and is large; install a CPU-only PyTorch first if you do not need a GPU.
 
-**Upgrading LLM endpoints and credentials.** An LLM `endpoint` with credentials in it is now refused before any request; move the key to `api_key_file` or the provider's environment variable. The endpoint no longer defaults to `http://localhost:8000/v1`: `provider: local` must name its server (write `endpoint: http://localhost:8000/v1` to keep the old address), and `provider: openai` without an endpoint now sends to `https://api.openai.com/v1` — before, it went to localhost — and ignores `OPENAI_BASE_URL`; to use another server, set `endpoint`. An endpoint must be an `http(s)://` URL with a host. Under `MLNORM_NETWORK_POLICY=offline` or `explicit`, only a `localhost` or loopback-IP host is called: `0.0.0.0` is not one, so reach a server listening on all interfaces at `http://127.0.0.1:<port>`. Requests to a loopback endpoint no longer go through a proxy set in the environment, nor follow redirects. A `normalize-tokens` checkpoint records the endpoint requests went to, and resumes only with the same one: an `openai` checkpoint written without an endpoint by an earlier version recorded localhost and cannot be resumed, while a `local` one resumes once that same URL is written in the configuration. A checkpoint that recorded a credential (an inline `api_key` in a cascade's LLM stage, or credentials in an endpoint) cannot be resumed either: start a new run with a new checkpoint and output path, and delete that checkpoint or restrict access to it, since it holds the key. `anthropic` and `huggingface` ignore the endpoint and their checkpoints resume as before; changing only the key stays compatible.
+`Normalizer.check_requirements()` names any missing extra before work starts; `mlnorm normalize` runs it automatically.
 
-**Upgrading UFAL configurations.** UFAL no longer falls back to a guessed convention: a checkpoint without a declared one is refused before its weights are loaded (see [Backends and resources](#backends-and-resources)). A `compatibility_map` entry must now state `whitespace`, `target_format` and `sentinel_id_0_model` together, and a checkpoint loaded from a local directory needs one. A `normalize-tokens` checkpoint written by an earlier version does not record which checkpoint, revision and convention produced its slots, so it cannot be resumed; start a new run with a new checkpoint and output path.
+### Versions tested
 
-**Upgrading checkpoints written from the Python API.** A `normalize_tokens_file` checkpoint for the MFR, UFAL or cascade backend now records the run's configuration: the Normalizer options that change its tokens, the backend's arguments as they take effect, each MFR dictionary by the SHA-256 of its content, and a cascade's stages in order with their thresholds and settings. A dictionary rewritten at the same path no longer resumes, and one that changes after a run recorded it is not loaded. A checkpoint an earlier version wrote from the API recorded none of this (`config: null`) and cannot be resumed; start a new run with a new checkpoint and output path. LLM checkpoints, and checkpoints written by `mlnorm normalize-tokens`, are unchanged.
+The ranges in `pyproject.toml` are lower bounds, not a list of tested versions. MLNorm 0.1 has been checked with:
 
-**What a resume does not check yet.** A `mlnorm normalize-tokens` checkpoint records the `--backend-config` file as written: an MFR dictionary by its path, not its content, and a cascade's stages without their defaults or their dictionaries' content. An LLM run started from the Python API does not record the Normalizer options (`bias`, `casing`, `abstain_below`, ...). Keep these unchanged between a failed attempt and its resume, or start a new run. The run manifest records the SHA-256 of each MFR dictionary as it was loaded.
+| Package | Versions |
+|---------|----------|
+| Python | 3.10 (clean installs of the wheel and source distribution; offline test suite), 3.12 (UFAL and LLM evaluation runs) |
+| huggingface_hub | 0.36.2, 2.7.0 |
+| PyYAML | 6.0.3, 6.0.4 |
+| torch | 2.6.0 |
+| transformers | 4.51.3 (offline test suite), 5.9.0 (UFAL evaluation runs, tests) |
+| openai | 2.41.1 |
 
-**Upgrading `dict-build` commands.** `dict-build` now builds under `--observation-policy context_free_v1` by default when the sources are given as flags; pass `--observation-policy independent` to keep the old rules, for example to extend a `--base` built that way. A `--config` file sets each source's settings itself: its `multilexnorm` source still defaults to `observation_policy: independent`, so set `observation_policy: context_free_v1` there to get the new default. A `--base` path that does not exist is an error. Without `--sources` it uses only the sources whose input you give (`--data-dir`/`--train`, `--wortschatz-dir`, `--hunspell-dir`, `--user-lexicon`, `--llm-dict-dir`/`--llm-dict`), and an input path that does not exist is an error.
+Other versions within the declared ranges, and Python 3.11, have not been tested.
 
-**Managed data resources are not downloaded in 0.1.** Earlier development versions downloaded the managed data resources (`normdict`, `wortschatz`, `hunspell`, `dict`, `multilexnorm++`) from the `hadung1802/mlnorm-resources` dataset on demand. This release provides none of them: nothing fetches them on demand, and `mlnorm download --resource NAME` or `--all` reports this and exits with status 1 without downloading. Pass your own files instead (`normdict_paths`/`normdict_dir` for MFR; `--data-dir`/`--train`, `--wortschatz-dir`, `--hunspell-dir`, `--llm-dict-dir` for `dict-build`). A copy you already have in `MLNORM_RESOURCES_DIR` or the Hugging Face cache is still used. UFAL checkpoints are downloaded as before.
+## Quick start (offline, MFR)
 
-## Quick start (offline)
-
-This example uses the MFR backend, which normalizes by dictionary lookup. It needs no network access, model or extra: build a small dictionary from MultiLexNorm-format data — one `raw<TAB>normalized` pair per line, a blank line between sentences — and normalize with it.
+The MFR backend needs no network access, model or extra. Build a small dictionary from annotated data in the MultiLexNorm format — one `raw<TAB>normalized` pair per line, a blank line between sentences — and normalize with it:
 
 ```bash
 printf 'u\tyou\nr\tare\nlate\tlate\n\nwanna\twant to\ngo\tgo\n\n' > train.norm
@@ -102,7 +160,7 @@ for tok in result.edits():           # only the tokens that changed
 # wanna -> want to SPLIT
 ```
 
-### CLI
+### Command line
 
 ```bash
 printf 'normdict_dir: dicts\n' > mfr.yaml
@@ -112,59 +170,422 @@ mlnorm normalize --lang en --backend mfr --backend-config mfr.yaml --input posts
 # want to go?
 ```
 
-`--backend-config` reads YAML, which needs PyYAML: the `llm` and `llm-huggingface` extras install it, and for other backends the `yaml` extra does (`huggingface_hub`, a core dependency, currently installs it too). `mlnorm --help` lists the other commands: `normalize-tokens` and `normalize-dataset` for pre-tokenized data and datasets, `evaluate` and `compare` for scoring, `dict-build`, `dict-verify` and `mfr-build` for dictionaries, `download` for UFAL checkpoints, and `resources` to list and verify installed resources.
+`--backend-config` reads YAML through PyYAML. The `llm` and `yaml` extras install it; `huggingface_hub` currently installs it too. Run `mlnorm --help` for the list of commands, and `mlnorm <command> --help` for their options.
 
-## Backends and resources
+## Raw text and pre-tokenized input
 
-- **MFR** (core). Most-frequent-replacement lookup in a normalization dictionary (`*.normdict.json`). MLNorm 0.1 ships no dictionary and downloads none: build your own from annotated `.norm` data with `mlnorm dict-build`, as in the [quick start](#quick-start-offline), and select it with `normdict_paths` or `normdict_dir` in the backend configuration. Without one, the backend stops with a message naming these options. Ready-made dictionaries are planned for a later release. For independent MultiLexNorm++ test evaluation, build the dictionary from the train/dev splits only (the default), verify it with `mlnorm dict-verify --strict --require-eval-independent`, and select each file explicitly with `normdict_paths` and `require_eval_independence: true`.
-- **UFAL** (`ufal` extra). ByT5 checkpoints listed under [Language profiles](#language-profiles), with their verification status, at pinned revisions, downloaded from the Hugging Face Hub on first use and cached. To run offline, fetch them first, e.g. `mlnorm download --backend ufal --lang en`; it fetches only the checkpoints the profiles enable. A checkpoint runs only with the convention declared for its exact revision (how whitespace sits around the input's sentinel tokens, the target format, and the model's `<extra_id_0>` ID); nothing is inferred from the checkpoint's files. For a checkpoint mlnorm declares none for — a local directory given through `model_map`, another revision, or a profile marked "Convention pending" — state it in the backend configuration: `compatibility_map: {<checkpoint>: {whitespace: ..., target_format: ..., sentinel_id_0_model: ..., revision: ...}}`, where `revision` is the full commit SHA the declaration holds for (a branch or tag such as `main` is refused; no `revision` for a local directory). Lockfile pins must be commit SHAs too. A declaration that contradicts a shipped one is refused unless `allow_convention_override: true` is set, which the run manifest records.
-- **LLM** (`llm` extra). OpenAI-compatible chat APIs, including local servers. The configuration names `provider` and `model`. The default token mode answers each token slot by address and fails a run with unanswered slots rather than copying them; it needs the model's `context_window_tokens` and `max_output_tokens` (the `huggingface` provider reads them from the model), checked before any input is read. `mode: string` (whole-sentence rewrite) is opt-in. The API key comes from the provider's environment variable (e.g. `OPENAI_API_KEY`) or an `api_key_file`; never commit a key. `provider: openai` sends to `https://api.openai.com/v1` unless `endpoint` names another server (`OPENAI_BASE_URL` is not read); `provider: local` needs `endpoint`, the URL of its OpenAI-compatible server (e.g. `http://127.0.0.1:8000/v1`). With `MLNORM_NETWORK_POLICY=offline` or `explicit`, only an endpoint whose host is `localhost` or a loopback IP is called. A loopback endpoint is always called directly: proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) are not used for it and a redirect fails the call instead of being followed. An `endpoint` that carries credentials (`user:password@host`, or a query parameter such as `api_key=` or `sig=`) is refused, because URLs reach HTTP logs and run records; `normalize-tokens` checkpoints never record a key, also not one given to an LLM stage of a cascade. The CLI takes LLM settings through `--backend-config`; the `llm` extra installs the PyYAML it reads with, so no separate `yaml` extra is needed.
-- **Cascade** (core). Runs backends in order, e.g. a confident MFR lookup first and another backend for the rest.
+MLNorm accepts two kinds of input, and they behave differently.
 
-Network access for checkpoints follows `MLNORM_NETWORK_POLICY`: `auto` (default) downloads them on first use, `explicit` allows only explicit downloads such as `mlnorm download --backend ufal`, and `offline` never uses the network. The managed data resources (`normdict`, `wortschatz`, `hunspell`, `dict`, `multilexnorm++`) are not provided in 0.1 and are never downloaded, whatever the policy; `mlnorm download --resource` and `--all` say so and exit with status 1. A copy already installed (in `MLNORM_RESOURCES_DIR` if set, otherwise the Hugging Face cache) is still used, and `mlnorm resources list` shows what is installed.
+| | Raw text | Pre-tokenized |
+|---|---|---|
+| Python | `Normalizer.normalize`, `Normalizer.normalize_batch` | `Normalizer.normalize_tokens`, `mlnorm.normalize_tokens_file`, `mlnorm.normalize_tokens_dir` |
+| CLI | `mlnorm normalize`; `mlnorm normalize-dataset` | `mlnorm normalize-tokens`; `mlnorm normalize-dataset --token-level` (CoNLL-U) |
+| Tokenization | The profile's tokenizer or segmenter splits the text, and the output text is rebuilt from the normalized tokens | Your tokens are used as they are: nothing is re-tokenized |
+| Result | Normalized text, optionally with per-token details and character alignment | One output per input token |
 
-## Building the general-purpose dictionaries (maintainers)
+Choose pre-tokenized input when your data is already tokenized, for example to score against gold annotations. Backends were trained on, or build dictionaries from, data tokenized in a particular way, so tokens that follow the same convention give the best results.
 
-Two scripts in a checkout of the repository prepare a `normdict` resource. They are neither installed with the package nor included in its source distribution, and every location is chosen by the caller; relative paths are resolved from the directory the command runs in. No such resource is published for 0.1, and mlnorm does not download one until a release provides it.
+### Raw text
 
-For the general-purpose resource, use the official corpus mapped to MLNorm language codes. The example below assumes that the test annotations and vocabulary inputs have been cleared for redistribution. Include them explicitly and record the sources and splits for each dictionary.
+```python
+results = nz.normalize_batch(["u r late", "wanna go?"])   # one backend call for the batch
+print([r.text for r in results])                         # ['you are late', 'want to go?']
+```
+
+`mlnorm normalize --input FILE` reads one text per line and writes one normalized line per input line; blank lines are kept. Without `--output` it writes to standard output. `--format jsonl` writes one JSON object per line, with `text`, `lang`, `text_source` and, when backends report it, a `provenance` count. Adding `--alignment` includes per-token details (`raw`, `output`, `op`, `score`, `backend`, `candidate_source`, `abstained`) and character spans.
+
+### Pre-tokenized: token slots
+
+Input is JSON Lines: one sentence per line, with a `tokens` list of strings and, normally, an integer `sentence_idx`. With the dictionary and `mfr.yaml` from the quick start:
+
+```bash
+cat > posts.tokens.jsonl <<'EOF'
+{"sentence_idx": 0, "tokens": ["u", "r", "late"]}
+{"sentence_idx": 1, "tokens": ["wanna", "go", "?"]}
+EOF
+mlnorm normalize-tokens --lang en --backend mfr --backend-config mfr.yaml \
+    --input posts.tokens.jsonl --output posts.norm.jsonl --require-ids
+cat posts.norm.jsonl
+# {"sentence_idx": 0, "tokens": ["you", "are", "late"]}
+# {"sentence_idx": 1, "tokens": ["want to", "go", "?"]}
+```
+
+The token-slot contract:
+
+- Each output record is its input record with `tokens` replaced by the normalized tokens; other fields are kept.
+- Output records follow input order. A `sentence_idx` that is duplicated or goes backwards is an error; `--order sentence-idx` sorts on purpose instead.
+- The number and order of slots never change. An expansion stays in its slot (`"wanna"` → `"want to"`), and a deletion is an empty string `""` in its slot.
+- `--require-ids` refuses records without their own `sentence_idx`. Without it, missing ids are numbered from the record position.
+- A slot that a backend could not answer fails the run; it is not silently filled with a copy of the input. The UFAL option `generation_failures: record` is the one exception. With it, a slot whose generation failed keeps its raw token, and the record gets a `slot_status` field marking the slot (see [Evaluation](#evaluation)).
+
+The output file is written only when the whole input succeeds. For long runs, `--checkpoint NEW_FILE` records each finished batch; after a failure, rerun with `--resume-checkpoint OLD_FILE --checkpoint NEW_FILE` to continue without repeating the finished batches. `--input-dir`/`--output-dir` process every `*.tokens.jsonl` file of a directory tree (`--glob` changes the pattern). `--manifest FILE` writes a JSON record of the run, without credentials.
+
+From Python:
+
+```python
+normalized, alignment = nz.normalize_tokens([["u", "r", "late"], ["wanna", "go", "?"]])
+print(normalized)   # [['you', 'are', 'late'], ['want to', 'go', '?']]
+
+from mlnorm import normalize_tokens_file
+normalize_tokens_file(nz, "posts.tokens.jsonl", "posts.norm.jsonl", require_ids=True)
+```
+
+### Dataset directories
+
+`mlnorm normalize-dataset` normalizes every file of the chosen format in a directory tree and writes the results under the output directory with the same layout. Like the other normalization commands, it needs `--lang` and `--backend`. With the dictionary and `mfr.yaml` from the quick start:
+
+```bash
+mkdir -p corpus && printf 'u r late\nwanna go?\n' > corpus/posts.txt
+mlnorm normalize-dataset --lang en --backend mfr --backend-config mfr.yaml \
+    --input-dir corpus --output-dir corpus-norm --file-format text
+cat corpus-norm/posts.txt
+# you are late
+# want to go?
+```
+
+Formats (`--file-format`):
+
+- `text` — `*.txt` files, one text per line (raw-text path);
+- `csv` — the column named by `--text-field` (default `text`; raw-text path);
+- `conllu` — the `# text =` lines (raw-text path), or with `--token-level` the FORM column as token slots, rebuilding `# text` afterwards;
+- `vlsp-txt` — experimental.
+
+## Backends
+
+### MFR
+
+Most-frequent-replacement lookup in a normalization dictionary (`*.normdict.json`). MLNorm 0.1 ships no dictionary and downloads none. Build your own from annotated `.norm` data with `mlnorm dict-build`, as in the [quick start](#quick-start-offline-mfr), and point the backend at it with one of these settings:
+
+- `normdict_paths` — a file per language;
+- `normdict_dir` — a directory holding `<lang>.normdict.json` files.
+
+Without a dictionary the backend stops with a message naming these settings. A dictionary you already installed under `MLNORM_RESOURCES_DIR` or in the Hugging Face cache is still used.
+
+`dict-build` takes its sources as flags:
+- `--train` or `--data-dir` for annotated data;
+- `--wortschatz-dir`, `--hunspell-dir`, `--user-lexicon`, `--llm-dict-dir` for vocabulary;
+- `--config` for a YAML recipe.
+
+By default it uses only the `train` and `dev` splits.
+
+**Evaluating with MFR.** A dictionary built from the split you evaluate on scores its own labels. For an independent MultiLexNorm(++) test score, build from train/dev only (the default), check the dictionary with `mlnorm dict-verify --strict --require-eval-independent`, and select each file with `normdict_paths` together with `require_eval_independence: true`.
+
+### UFAL
+
+ByT5 checkpoints at pinned revisions (`ufal` extra). The backend runs on CPU or GPU (`device`, CLI `--device cpu|cuda`; batch size via `batch_size` or `--batch-size`).
+
+**Twelve default checkpoints.** For `da de en es hr it nl sl sr tr iden trde`, the profile's ÚFAL checkpoint is used without further configuration:
+
+```python
+nz = Normalizer(lang="de", backend="ufal")
+```
+
+Checkpoints are downloaded from the Hugging Face Hub on first use and cached. To work offline afterwards, fetch them first:
+
+```bash
+mlnorm download --backend ufal --lang de en    # without --lang: all twelve
+```
+
+**`id` and `vi`.** MLNorm declares the input/output convention of these checkpoints, but you select them explicitly:
+
+```python
+nz = Normalizer(lang="vi", backend="ufal", model_map={"vi": "hadung1802/ufal-vi"})
+```
+
+```bash
+mlnorm normalize-tokens --lang vi --backend ufal --model-path hadung1802/ufal-vi \
+    --input vi.tokens.jsonl --output vi.norm.jsonl
+```
+
+**`ja`, `ko` and `th`.** Select the checkpoint and declare its convention for the pinned revision in the backend configuration:
+
+```yaml
+# ufal-ja.yaml — for ko or th, use that checkpoint and its revision (table below)
+compatibility_map:
+  hadung1802/ufal-ja:
+    revision: 187d13482f876be31cff1e75c8d34de0a0749e3e
+    whitespace: spaced
+    target_format: plain
+    sentinel_id_0_model: 259
+```
+
+```bash
+mlnorm normalize-tokens --lang ja --backend ufal --model-path hadung1802/ufal-ja \
+    --backend-config ufal-ja.yaml --input ja.tokens.jsonl --output ja.norm.jsonl
+```
+
+In Python, pass the same mapping as `backend_config={"compatibility_map": {...}}` together with `model_map={"ja": "hadung1802/ufal-ja"}`.
+
+| Checkpoint | Revision |
+|------------|----------|
+| `hadung1802/ufal-ja` | `187d13482f876be31cff1e75c8d34de0a0749e3e` |
+| `hadung1802/ufal-ko` | `522e5dc46a8d82fd93498a39af67bccd2a259991` |
+| `hadung1802/ufal-th` | `3bd67b5e7456c5aa95172aae8eac3b008fe7f513` |
+
+All five checkpoints use the convention `whitespace: spaced`, `target_format: plain`, `sentinel_id_0_model: 259`. Licensing information for these checkpoints will be published later. `mlnorm download --backend ufal` does not fetch them yet: they are downloaded on their first use under the default network policy (`auto`). Run them once with network access before you work offline.
+
+**Long inputs.** By default each sentence is encoded whole. Above the profile's encoder length this logs a warning, and memory grows with the square of the length. To split an over-long sentence into one bounded window per token instead, set `context_policy: bounded_target_window_v1` together with `max_encoded_length`. The limit is counted in ByT5 input IDs, about one per UTF-8 byte. The MLNorm evaluation runs used 200 for `id`, 256 for `vi`, 384 for `ja` and `ko`, and 648 for `th`.
+
+**Conventions.** A checkpoint runs only with the convention declared for its exact revision: how whitespace sits around the input's sentinel tokens, the target format, and the model's `<extra_id_0>` ID. Nothing is inferred from the checkpoint's files. For a checkpoint MLNorm declares none for — a local directory given through `model_map`, or another revision — state it in `compatibility_map`. Give all three fields, plus the full commit SHA as `revision` for a Hub checkpoint; a branch or tag such as `main` is refused. A declaration that contradicts a shipped one is refused unless `allow_convention_override: true` is set, which the run manifest records.
+
+### LLM
+
+The LLM backend (`llm` extra) supports **token mode**: the model answers each token slot by its address, and a run with unanswered slots fails instead of copying them. It works with raw text too: `normalize` tokenizes first, then asks for each token. The CLI reads LLM settings only from a YAML file given with `--backend-config`; the Python API takes the same keys as `backend_config`.
+
+**Required settings:**
+- `provider` — `openai` or `local`;
+- `model`;
+- the model's limits, `context_window_tokens` and `max_output_tokens`. They are checked before any input is read; set them to what your endpoint actually serves.
+
+**A local OpenAI-compatible server**, here Ollama. The settings are those of a verified configuration with a Qwen2.5 7B Instruct model served with an 8192-token context:
+
+```bash
+printf 'FROM qwen2.5:7b-instruct-q4_K_M\nPARAMETER num_ctx 8192\n' > Modelfile
+ollama create qwen25-7b:ctx8192 -f Modelfile
+```
+
+```yaml
+# llm-local.yaml — contains no credential
+provider: local
+endpoint: http://127.0.0.1:11434/v1   # required for provider: local
+model: "qwen25-7b:ctx8192"
+context_window_tokens: 8192           # the context the server gives the model (Ollama: num_ctx)
+max_output_tokens: 1024
+structured_output: json_schema        # opt-in for local servers that accept JSON Schema
+scoring: none
+seed: null
+prompt_overhead_tokens: 128
+```
+
+```bash
+export OPENAI_API_KEY=ollama   # the OpenAI client needs a key; Ollama ignores its value
+mlnorm normalize-tokens --lang en --backend llm --backend-config llm-local.yaml \
+    --input posts.tokens.jsonl --output posts.llm.jsonl
+```
+
+**The OpenAI API** (`provider: openai`) sends requests to `https://api.openai.com/v1` unless `endpoint` names another server. `OPENAI_BASE_URL` is not read.
+
+```yaml
+# llm-openai.yaml
+provider: openai
+model: <model id>
+context_window_tokens: <the model's context window>
+max_output_tokens: <the model's output limit>
+structured_output: json_schema
+scoring: none
+```
+
+**API keys.** Provide the key through the provider's environment variable (`OPENAI_API_KEY`) or `api_key_file: <path>`, never in a file you share or commit.
+- An `endpoint` that carries credentials, such as `user:password@host` or a query parameter like `api_key=`, is refused.
+- Run manifests, `normalize-tokens` checkpoints and LLM traces never record a key.
+- If a provider rejects a request, the CLI shows only the error type and HTTP status, never the provider's message.
+
+**Cost and privacy.**
+- Every request sends your text to the configured endpoint. With a paid API, each request is billed, including retries and recovery requests.
+- `batch_sentences` sets how many sentences share a request; `max_retries` and `recovery_retries` bound the extra calls.
+- Try a small sample first.
+- Completed responses are cached by default in `.mlnorm_llm_cache.sqlite` in the working directory, so a repeated identical request is answered from the cache instead of the API. The cache holds the model's output. Set `cache: none` to turn it off.
+
+**Network.** Under `MLNORM_NETWORK_POLICY=offline` or `explicit`, only an endpoint whose host is `localhost` or a loopback IP is called. `0.0.0.0` is not a loopback host, so reach a server listening on all interfaces at `http://127.0.0.1:<port>`. A loopback endpoint is always called directly: proxy variables are not used for it, and a redirect fails the call instead of being followed.
+
+**Tracing.** `normalize-tokens --llm-trace-dir NEW_DIR` records every request, raw response and decision of a run, for debugging. The trace holds your text and the model's output, but no credentials.
+
+**Output quality** depends on the model you choose. Passing the structural checks means every slot was answered, not that every answer is right. Review a sample of the output for your language before relying on it.
+
+## Evaluation
+
+`mlnorm evaluate` scores one prediction file against gold annotations; `mlnorm compare` scores several and prints a table:
+
+```bash
+mlnorm evaluate --gold test.norm --pred pred.norm
+mlnorm compare --gold test.norm --pred mfr:pred_mfr.norm ufal:pred_ufal.norm
+```
+
+**File format.** Both files use the `.norm` format: one `raw<TAB>normalized` line per token, a blank line between sentences. The raw column of the prediction must match the gold file token for token. A gold file without normalization labels is refused.
+
+**Modes and output.**
+- The default `--mode oracle` reports token-level LAI, accuracy, ERR, precision, recall and F1.
+- `--mode string` compares whole sentences: exact match, CER, and chrF with the `eval` extra.
+- `--json` prints the metrics as one JSON document.
+
+**From token-slot output.** To score `normalize-tokens` output:
+1. Write the gold file's raw tokens as JSONL records, each with its own `sentence_idx`.
+2. Run `normalize-tokens --require-ids` on that file.
+3. Pair each input token with its output.
+
+Check the pairing before you score:
+- Both files must hold the same records, in the same order, with the same number of slots.
+- No slot may carry a recorded generation failure. The UFAL backend writes these into a `slot_status` field when configured with `generation_failures: record`. A failed slot holds its raw token, and `evaluate` would count that copy as correct whenever the gold token is unchanged.
+- A `slot_status` field must be well formed: `{"version": 1, "values": [...]}` with exactly one value per token, each `ok`, `invalid_utf8` or `incomplete_generation`. A field that does not match is treated as an error, not as "no failures".
+
+The script below stops, without writing `pred.norm`, if any check fails:
+
+```python
+import json
+
+def read_records(path):
+    with open(path, encoding="utf-8-sig") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+inputs = read_records("test.tokens.jsonl")
+outputs = read_records("test.pred.jsonl")
+if len(inputs) != len(outputs):
+    raise SystemExit(f"{len(inputs)} input records but {len(outputs)} output records")
+
+SLOT_VALUES = {"ok", "invalid_utf8", "incomplete_generation"}
+
+def slot_status(out, sid):
+    """The record's per-slot status values, or None when it has no slot_status."""
+    if "slot_status" not in out:
+        return None
+    status = out["slot_status"]
+    if (not isinstance(status, dict) or set(status) != {"version", "values"}
+            or type(status["version"]) is not int or status["version"] != 1
+            or not isinstance(status["values"], list)
+            or len(status["values"]) != len(out["tokens"])
+            or not all(isinstance(v, str) and v in SLOT_VALUES for v in status["values"])):
+        raise SystemExit(f"sentence_idx {sid}: invalid slot_status {status!r}")
+    return status["values"]
+
+lines = []
+for src, out in zip(inputs, outputs):
+    sid = src["sentence_idx"]
+    if out.get("sentence_idx") != sid or len(out["tokens"]) != len(src["tokens"]):
+        raise SystemExit(f"sentence_idx {sid}: the output record does not match its input")
+    values = slot_status(out, sid)
+    failed = [slot for slot, value in enumerate(values or []) if value != "ok"]
+    if failed:
+        raise SystemExit(f"sentence_idx {sid}: generation failed in slots {failed}")
+    lines += [f"{raw}\t{pred}\n" for raw, pred in zip(src["tokens"], out["tokens"])]
+    lines.append("\n")
+
+with open("pred.norm", "w", encoding="utf-8") as norm:
+    norm.writelines(lines)
+```
+
+Rerun the failed sentences, or report them separately, before you score; `evaluate` itself has no notion of a failed slot. It does check that the raw column of `pred.norm` matches the gold file.
+
+**Independence.** A score means little when the system has already seen the evaluated annotations. Typical cases are an MFR dictionary built from the test split, or a dictionary or model built from data that overlaps the evaluated set. For MFR, see [Evaluating with MFR](#mfr).
+
+## Network access and resources
+
+`MLNORM_NETWORK_POLICY` controls network access for model checkpoints:
+- `auto` (default) downloads them on first use;
+- `explicit` allows only explicit downloads such as `mlnorm download --backend ufal`;
+- `offline` never uses the network.
+
+Downloads go to the Hugging Face cache.
+
+**Managed data resources are not provided in 0.1.** The data resources named in the registry (`normdict`, `wortschatz`, `hunspell`, `dict`, `multilexnorm++`) are never downloaded, whatever the policy; `mlnorm download --resource NAME` and `--all` say so and exit with status 1. Pass your own files instead:
+- MFR: `normdict_paths` or `normdict_dir`;
+- `dict-build`: `--data-dir`/`--train`, `--wortschatz-dir`, `--hunspell-dir`, `--llm-dict-dir`.
+
+A copy already installed (under `MLNORM_RESOURCES_DIR` if set, otherwise in the Hugging Face cache) is still used.
+
+**The `resources` command:**
+- `mlnorm resources list` shows what is installed.
+- `mlnorm resources verify` checks installed copies. It needs a target: `--backend ufal`, optionally with `--lang`, for checkpoints; `--resource NAME` for one data resource; or `--all`. For example, after `mlnorm download --backend ufal --lang de en`:
+
+  ```bash
+  mlnorm resources verify --backend ufal --lang de en
+  ```
+
+  This checks that the pinned revisions of those checkpoints, and of the base tokenizer, are in the Hugging Face cache. Each entry is reported as `verified`, `unverified` (present, but there is no hash to compare it with), `missing`, `partial` or `hash_mismatch`. The exit status is 0 only when every entry is `verified`. MLNorm 0.1 records no hashes for UFAL checkpoints, so a checkpoint that is present is reported as `unverified` and the command exits with status 1.
+- `mlnorm resources lock` writes `mlnorm-lock.json` with the pinned revisions. Lockfile pins must be full commit SHAs.
+
+## Known limitations
+
+- **Segmentation.** Raw-text input in Japanese, Korean and Thai goes through a segmenter: fugashi/UniDic, falling back to SudachiPy, for `ja`; whitespace (eojeol) for `ko`; PyThaiNLP `newmm` for `th`. Its agreement with the tokenization of the training data has not been verified yet. When your data already follows that tokenization, prefer pre-tokenized input.
+- **What a resume does not check yet.** A `mlnorm normalize-tokens` checkpoint records the `--backend-config` file as written. An MFR dictionary is recorded by its path, not its content, and a cascade's stages without their defaults or their dictionaries' content. An LLM run started from the Python API does not record the Normalizer options (`bias`, `casing`, `abstain_below`, ...). Keep these unchanged between a failed attempt and its resume, or start a new run. The run manifest records the SHA-256 of each MFR dictionary as it was loaded.
+- **Abstention.** `--abstain-below` and `--abstain-margin` (Python: `abstain_below`, `abstain_margin`) keep a token unchanged when the backend's score is low. Scores are on each backend's own scale, so a threshold does not carry over from one backend to another.
+
+## Notes for users of pre-release versions
+
+These changes affect code, configurations or checkpoints written for development versions of MLNorm:
+
+- **No default backend.** Earlier versions used UFAL when no backend was named. `Normalizer("en")` becomes `Normalizer("en", backend="ufal")`; CLI commands gain `--backend ufal`.
+- **LLM configuration.**
+  - `provider` and `model` are required, and token mode is the default.
+  - A `normalize-tokens` checkpoint written with a configuration that left out `mode` recorded `mode: string`. To resume it, add `mode: string` to that configuration; `normalize-tokens` still uses the token protocol. Otherwise start a new run with a new checkpoint path.
+- **LLM endpoints and credentials.**
+  - An `endpoint` with credentials in it is refused.
+  - `provider: local` must name its server; the old default was `http://localhost:8000/v1`.
+  - `provider: openai` without an endpoint now goes to `https://api.openai.com/v1` instead of localhost.
+  - A `normalize-tokens` checkpoint records the endpoint and resumes only with the same one. A checkpoint that recorded a credential cannot be resumed: start a new run, and delete or restrict that checkpoint, since it holds the key.
+- **UFAL.**
+  - A checkpoint without a declared convention is refused before its weights are loaded.
+  - A `compatibility_map` entry must state all three fields.
+  - `normalize-tokens` checkpoints written by earlier versions cannot be resumed.
+- **Python API checkpoints.** A `normalize_tokens_file` checkpoint for MFR, UFAL or cascade now records the run's configuration, including each MFR dictionary's SHA-256. Older ones (`config: null`) cannot be resumed.
+- **`dict-build`.**
+  - Flag-given sources default to `--observation-policy context_free_v1`; pass `--observation-policy independent` for the old rules.
+  - In a `--config` recipe, a `multilexnorm` source still defaults to `independent`.
+  - A `--base` path that does not exist is an error.
+  - Without `--sources`, only the sources whose input you give are used.
+- **Managed data resources** are no longer downloaded on demand ([Network access and resources](#network-access-and-resources)).
+
+## Building dictionaries from a checkout (maintainers)
+
+Two scripts in the repository prepare general-purpose dictionaries. They are neither installed with the package nor included in its source distribution. Every location is chosen by the caller, and relative paths are resolved from the directory the command runs in.
 
 ```bash
 # 1. Hunspell word lists into a directory you choose. Each set gets SOURCE.json
 #    with the upstream repository and commit. Exit status 1 if any set failed.
 bash scripts/download_hunspell.sh --dest work/hunspell        # add --include-ja for ja
 
-# 2. Stage the general-purpose dictionaries with context_free_v1.
+# 2. Stage dictionaries with context_free_v1 from data in the MultiLexNorm format.
 python scripts/rebuild_normdicts.py \
     --data-dir work/multilexnorm++ \
-    --include-test \
     --wortschatz-dir work/wortschatz --hunspell-dir work/hunspell \
     --allow-missing-vocab iden,trde \
     --output build/normdict --report build/normdict-report.json
 
-# 3. Verify the staged artifacts before publishing them.
+# 3. Verify the staged artifacts.
 mlnorm dict-verify build/normdict --strict
 ```
 
-- `rebuild_normdicts.py` defaults to `train,dev` and `context_free_v1`. For benchmark evaluation, start a fresh build in a separate output directory and omit `--include-test`. The build records the observation policy and actual input splits in provenance.
-- Each language needs at least one valid word from a given Wortschatz or Hunspell source; a file that holds no valid word does not count. `--allow-missing-vocab` names the languages of the build that legitimately have none (`iden` and `trde` in MultiLexNorm++); any other language without vocabulary fails, and a source that was given but cannot be read fails in every case.
-- `--dry-run` builds and reports without writing an artifact (a `--report` is still written). Use `--compare-to` with the current artifact directory to report deltas.
-- `download_hunspell.sh` copies the upstream license and readme files it finds next to each pair, but does not review them: check each set's terms before redistributing it. The Japanese set has no declared license.
+**Splits.**
+- `rebuild_normdicts.py` uses `train,dev` and `context_free_v1` by default, and records the policy and input splits in provenance.
+- `--include-test` adds test annotations. Use it only for a dictionary that will not be evaluated on that test set, and only with data whose terms allow it.
 
-## Running Tests
+**Vocabulary.**
+- Each language needs at least one valid word from a given Wortschatz or Hunspell source.
+- `--allow-missing-vocab` names the languages that legitimately have none (`iden` and `trde` in MultiLexNorm++).
+- A source that was given but cannot be read fails the build.
 
-The tests live in the repository only: they are not part of the installed package or of its source distribution, so run them from a checkout.
+**Other options.** `--dry-run` builds and reports without writing an artifact. `--compare-to` reports differences from an existing artifact directory.
+
+**Licenses.** `download_hunspell.sh` copies the upstream license and readme files it finds, but does not review them. Check each set's terms before redistributing a dictionary built from it. The Japanese set has no declared license.
+
+## Running tests
+
+The tests live in the repository only; they are not part of the installed package or of its source distribution. From the repository root:
 
 ```bash
-cd mlnorm
 python -m pip install -e '.[dev,auto,ufal,llm,yaml]'
 MLNORM_NETWORK_POLICY=offline HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 pytest tests/
 ```
 
-The suite runs offline and needs no corpus, checkpoint or installed resource. A test that needs an optional extra is skipped with the extra to install named in the reason; with fewer extras installed, the rest of the suite still runs. Treat such skips as missing evidence, not as passes.
+**Offline by design.** The suite runs offline, with fake backends, and needs no corpus, checkpoint or installed resource.
 
-A few UFAL tests compare against the real pinned ByT5 tokenizers. Without them in the local Hugging Face cache, these tests are skipped ("tokenizer not available offline"); to run them, fetch the pinned tokenizers into the cache in a separate, explicit step.
+**Skipped tests.**
+- A test that needs an optional extra is skipped, and the skip reason names the extra to install. Treat such skips as missing evidence, not as passes.
+- A few UFAL tests compare against the real pinned ByT5 tokenizers. Without them in the local Hugging Face cache, they are skipped with "tokenizer not available offline".
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MLNorm is released under the MIT License — see [LICENSE](LICENSE). The MIT License covers MLNorm's own code only. It does not cover the models or data listed below, which come with their own terms.
+
+## Third-party resources
+
+MLNorm does not bundle model weights or datasets. The resources below are downloaded from their publishers or provided by you.
+
+| Resource | Used by | Source | License |
+|----------|---------|--------|---------|
+| ÚFAL MultiLexNorm 2021 ByT5 checkpoints (`ufal/byt5-small-multilexnorm2021-*`, 12 checkpoints) | UFAL backend (default checkpoints) | Hugging Face Hub, published by ÚFAL | Apache-2.0, as declared by their model cards at the pinned revisions. The cards ask users to cite Samuel & Straka (2021). |
+| MLNorm fine-tuned checkpoints (`hadung1802/ufal-{id,vi,ja,ko,th}`) | UFAL backend (`id`, `vi`, `ja`, `ko`, `th`) | Hugging Face Hub. Fine-tuned by the MLNorm authors on MultiLexNorm++ training data | Licensing information for these checkpoints will be published later. |
+| `google/byt5-small` tokenizer | UFAL backend, only when a checkpoint's own tokenizer files cannot be loaded | Hugging Face Hub | Apache-2.0, as declared by its model card |
+| Annotated data, dictionaries and vocabulary lists (e.g. MultiLexNorm, Wortschatz, Hunspell) | MFR dictionaries, evaluation | Provided by you | Their publishers' terms; check them before redistributing anything built from them |
+| LLM models | LLM backend | Chosen and accessed by you | The model provider's terms |
+
+Parts of MLNorm's evaluation and postprocessing code are adapted from the code of the ÚFAL MultiLexNorm 2021 system. Python dependencies are installed separately under their own licenses.

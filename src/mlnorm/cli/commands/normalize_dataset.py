@@ -22,7 +22,8 @@ def _add_normalize_dataset_args(parser: argparse.ArgumentParser) -> None:
                         help="Output directory (mirrors input structure)")
     parser.add_argument("--file-format", type=str, required=True,
                         choices=["conllu", "csv", "vlsp-txt", "text"],
-                        help="Dataset file format")
+                        help="Dataset file format: conllu, csv or text. "
+                             "Experimental: vlsp-txt")
     parser.add_argument("--text-field", type=str, default="text",
                         help="Column/field containing text (for csv format, default: text)")
     parser.add_argument("--token-level", action="store_true",

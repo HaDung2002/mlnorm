@@ -23,7 +23,8 @@ from __future__ import annotations
 import dataclasses
 import json
 import sqlite3
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -979,6 +980,16 @@ def _no_client(monkeypatch):
     monkeypatch.setattr(backend_module, "make_provider", refuse)
 
 
+def _sdk_importable(monkeypatch, name="openai"):
+    """
+    Let the preflight import an SDK that may not be installed (core has none).
+
+    An empty module, undone after the test. It has no client class, so a test
+    that built a real client would fail on it, not use an installed SDK.
+    """
+    monkeypatch.setitem(sys.modules, name, ModuleType(name))
+
+
 def _llm(**cfg):
     config = {"provider": "openai", "model": "gpt-x", "endpoint": _ENDPOINT,
               "cache": "none", "on_reject": "copy", **cfg}
@@ -994,17 +1005,33 @@ class TestBudgetPreflight:
     ], ids=["both", "window", "output"])
     def test_missing_limits_are_named_before_a_client_is_built(
             self, monkeypatch, provider, given, missing):
-        import sys
-        import types
-        if provider == "anthropic":   # the SDK check passes; the limits do not
-            monkeypatch.setitem(sys.modules, "anthropic", types.ModuleType("anthropic"))
+        # The SDK check passes; the limits do not.
+        _sdk_importable(monkeypatch, "anthropic" if provider == "anthropic" else "openai")
         _no_client(monkeypatch)
         backend = _llm(provider=provider, **given)       # mode: token by default
         with pytest.raises(TokenBudgetConfigError, match=f"{missing} not known"):
             backend.check_requirements()
         assert backend._provider is None
 
+    @pytest.mark.parametrize("provider, sdk, install", [
+        ("openai", "openai", "pip install mlnorm[llm]"),
+        ("local", "openai", "pip install mlnorm[llm]"),
+        ("anthropic", "anthropic", "pip install anthropic"),
+    ])
+    @pytest.mark.parametrize("mode", ["token", "string"])
+    def test_a_missing_sdk_is_named_before_a_client_is_built(
+            self, monkeypatch, mode, provider, sdk, install):
+        monkeypatch.setitem(sys.modules, sdk, None)     # import fails, installed or not
+        _no_client(monkeypatch)
+        backend = _llm(provider=provider, mode=mode, **_LIMITS)   # nothing else is wrong
+        with pytest.raises(ImportError) as exc:
+            backend.check_requirements()
+        assert f"The '{sdk}' package is required" in str(exc.value)
+        assert install in str(exc.value)
+        assert backend._provider is None
+
     def test_message_names_the_field_and_where_to_set_it(self, monkeypatch):
+        _sdk_importable(monkeypatch)
         _no_client(monkeypatch)
         with pytest.raises(TokenBudgetConfigError) as exc:
             _llm(max_output_tokens=8192).check_requirements()
@@ -1014,10 +1041,12 @@ class TestBudgetPreflight:
         assert "configs/" not in message          # no path that exists only in a checkout
 
     def test_limits_in_the_config_pass(self, monkeypatch):
+        _sdk_importable(monkeypatch)
         _no_client(monkeypatch)
         _llm(**_LIMITS).check_requirements()
 
     def test_string_config_forced_to_token_mode_is_checked(self, monkeypatch):
+        _sdk_importable(monkeypatch)
         _no_client(monkeypatch)
         backend = _llm(mode="string")
         backend.check_requirements()                     # string mode: no limits
@@ -1033,6 +1062,7 @@ class TestBudgetPreflight:
         assert backend._provider is None
 
     def test_token_mode_does_not_check_the_string_fallback(self, monkeypatch):
+        _sdk_importable(monkeypatch)
         checked = []
         fallback = SimpleNamespace(check_requirements=lambda: checked.append("fallback"))
         token = _llm(on_reject="ufal", **_LIMITS)
@@ -1046,6 +1076,7 @@ class TestBudgetPreflight:
         assert checked == ["fallback"]
 
     def test_normalizer_forwards_the_flag_to_the_llm(self, monkeypatch):
+        _sdk_importable(monkeypatch)
         _no_client(monkeypatch)
         nz = Normalizer(lang="en", backend="llm", backend_config={
             "provider": "openai", "model": "gpt-x", "endpoint": _ENDPOINT,
@@ -1154,6 +1185,7 @@ class TestBudgetPreflight:
             run()
 
     def test_cascade_stage_is_checked_by_the_same_rule(self, monkeypatch):
+        _sdk_importable(monkeypatch)
         _no_client(monkeypatch)
         stage = {"name": "llm", "provider": "openai", "model": "gpt-x",
                  "endpoint": _ENDPOINT, "cache": "none", "on_reject": "copy"}

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import fcntl
 import json
+import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -319,6 +321,12 @@ def _llm_config(path, mode=None):
     return str(path)
 
 
+def _sdk_importable(monkeypatch):
+    """Let the CLI's preflight import the openai SDK, installed or not: an empty
+    module, undone after the test. The provider is a fake; there is no client."""
+    monkeypatch.setitem(sys.modules, "openai", ModuleType("openai"))
+
+
 def _cli(argv):
     from mlnorm.cli import main
     try:
@@ -335,6 +343,7 @@ def _cli(argv):
 def test_cli_resume_across_the_mode_default_change(files, monkeypatch, capsys,
                                                    first_mode, resume_mode, resumes):
     import mlnorm.backends.llm.backend as backend_module
+    _sdk_importable(monkeypatch)
     fakes = [Fake(fail={SIDS[5]}), Fake(), Fake()]
     made = []
     monkeypatch.setattr(backend_module, "make_provider",
@@ -384,6 +393,7 @@ def test_cli_inline_key_stays_out_of_records_and_out_of_the_binding(files, monke
     manifest.
     """
     import mlnorm.backends.llm.backend as backend_module
+    _sdk_importable(monkeypatch)
     made = []
 
     def factory(*a, **k):
@@ -440,6 +450,7 @@ def test_cli_refuses_an_unusable_llm_config_before_reading_input(
         files, monkeypatch, capsys, cfg, needs):
     import mlnorm.backends.llm.backend as backend_module
     import mlnorm.runners as runners
+    _sdk_importable(monkeypatch)
     monkeypatch.setattr(backend_module, "make_provider",
                         lambda *a, **k: pytest.fail("a provider client was built"))
     monkeypatch.setattr(runners, "normalize_tokens_file",
@@ -762,6 +773,7 @@ def _cascade_cli(files, monkeypatch):
     """normalize-tokens with a cascade whose LLM stage has an inline key."""
     pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
     import mlnorm.backends.llm.backend as backend_module
+    _sdk_importable(monkeypatch)
     made = []
 
     def factory(*a, **k):

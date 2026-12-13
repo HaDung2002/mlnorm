@@ -2,11 +2,12 @@
 Command-line interface for mlnorm.
 
 Usage:
-    mlnorm --lang vi --input posts.txt --output norm.txt
-    mlnorm --lang auto --input mixed.txt --format jsonl --alignment
-    mlnorm evaluate --lang en --gold gold.norm --pred pred.norm
+    mlnorm normalize --lang en --backend mfr --backend-config mfr.yaml --input posts.txt --output norm.txt
+    mlnorm normalize --lang de --backend ufal --input posts.txt --format jsonl --alignment
+    mlnorm normalize-tokens --lang en --backend mfr --backend-config mfr.yaml --input in.tokens.jsonl --output out.tokens.jsonl
+    mlnorm evaluate --gold gold.norm --pred pred.norm
     mlnorm compare --gold gold.norm --pred ufal:pred_ufal.norm mfr:pred_mfr.norm
-    mlnorm normalize-dataset --lang vi --input-dir data/raw --output-dir data/norm --file-format conllu
+    mlnorm normalize-dataset --lang vi --backend mfr --backend-config mfr.yaml --input-dir data/raw --output-dir data/norm --file-format conllu
 """
 
 from __future__ import annotations

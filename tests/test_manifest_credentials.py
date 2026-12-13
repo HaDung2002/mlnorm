@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -38,7 +40,19 @@ def _sha256(path: Path) -> str:
 
 
 @pytest.fixture
-def run(tmp_path, monkeypatch, capsys):
+def importable_sdk(monkeypatch):
+    """
+    Let the commands' preflight import the openai SDK, installed or not.
+
+    The provider is always a fake here, so nothing needs the SDK itself. The
+    empty module is undone after the test and has no client class: a command
+    that built a real client would fail on it.
+    """
+    monkeypatch.setitem(sys.modules, "openai", ModuleType("openai"))
+
+
+@pytest.fixture
+def run(tmp_path, monkeypatch, capsys, importable_sdk):
     """Run normalize-tokens with *config* (YAML text); return what it recorded."""
     import mlnorm.backends.llm.backend as backend_module
     from mlnorm.cli import main
@@ -277,7 +291,7 @@ def test_mlnorm_errors_keep_their_message(run, tmp_path):
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
-def cli(tmp_path, monkeypatch, capsys):
+def cli(tmp_path, monkeypatch, capsys, importable_sdk):
     """Run one of the three commands on temporary data; the provider is *provider*."""
     import mlnorm.backends.llm.backend as backend_module
     from mlnorm.cli import main
@@ -567,7 +581,6 @@ def test_nested_stage_keys_are_redacted_in_both_stage_forms(tmp_path):
                                   "no-pyyaml"])
 def test_a_file_not_shown_clean_is_recorded_by_path_and_error_only(
         tmp_path, monkeypatch, case):
-    import sys
     path = tmp_path / "llm.yaml"
     if case == "invalid-yaml":
         path.write_text(f"api_key: {KEY}\nmodel: [unclosed\n", encoding="utf-8")

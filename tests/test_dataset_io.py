@@ -15,8 +15,10 @@ import pytest
 from mlnorm.dataset_io import (
     ConlluIO,
     CsvIO,
+    PlainTextIO,
     TextRecord,
     VlspTxtIO,
+    get_dataset_io,
 )
 
 
@@ -635,3 +637,62 @@ class TestConlluIOSentId:
 
         r2 = TextRecord("a.txt", 0, "hello")
         assert r2.sent_id is None
+
+
+# ---------------------------------------------------------------------------
+# PlainTextIO — UTF-8 output without a BOM
+# ---------------------------------------------------------------------------
+
+_BOM = b"\xef\xbb\xbf"
+
+
+class TestPlainTextIOEncoding:
+    """The text format reads UTF-8 with or without a BOM and always writes
+    plain UTF-8 without one: a BOM is not part of any line, and a tool that
+    reads the output as UTF-8 would otherwise see U+FEFF at its start."""
+
+    @staticmethod
+    def _round_trip(tmp_path, raw: bytes, replace: dict[int, str]) -> tuple[list, bytes]:
+        """Read *raw*, replace the records in *replace*, write them back.
+
+        Returns the records as read, ``(index, text)``, and the output bytes.
+        """
+        src, dst = tmp_path / "in.txt", tmp_path / "out" / "in.txt"
+        src.write_bytes(raw)
+        io = get_dataset_io("text")
+        records = io.read(str(src))
+        read = [(r.index, r.text) for r in records]
+        for rec in records:
+            if rec.index in replace:
+                rec.text = replace[rec.index]
+        io.write(str(src), str(dst), [r for r in records if r.index in replace])
+        return read, dst.read_bytes()
+
+    def test_text_format_is_plain_text_io(self):
+        assert isinstance(get_dataset_io("text"), PlainTextIO)
+
+    def test_input_without_bom_gives_output_without_bom(self, tmp_path):
+        raw = "u r late\n\nwanna go?\nkeep me\n".encode("utf-8")
+        read, out = self._round_trip(
+            tmp_path, raw, {0: "you are late", 2: "want to go?"})
+        assert read == [(0, "u r late"), (2, "wanna go?"), (3, "keep me")]
+        assert not out.startswith(_BOM)
+        # Line 1 is blank and line 3 had no replacement: both stay as they were.
+        assert out == "you are late\n\nwant to go?\nkeep me\n".encode("utf-8")
+
+    def test_bom_input_is_read_without_the_bom_and_written_without_one(self, tmp_path):
+        raw = _BOM + "ko bik\n   \nxin chào 😀\n東京 ✨ ข่าว\n".encode("utf-8")
+        read, out = self._round_trip(tmp_path, raw, {0: "không biết"})
+        # The BOM is not part of the first record, and no record holds U+FEFF;
+        # the whitespace-only line 1 is not a record.
+        assert read == [(0, "ko bik"), (2, "xin chào 😀"), (3, "東京 ✨ ข่าว")]
+        assert out[:3] != _BOM
+        # Only line 0 is replaced; the whitespace-only line and the
+        # unreplaced lines keep their exact Unicode content.
+        assert out.decode("utf-8") == "không biết\n   \nxin chào 😀\n東京 ✨ ข่าว\n"
+
+    def test_unreplaced_first_line_of_a_bom_input_loses_only_the_bom(self, tmp_path):
+        raw = _BOM + "xin chào\nko bik\n".encode("utf-8")
+        _, out = self._round_trip(tmp_path, raw, {1: "không biết"})
+        assert out == "xin chào\nkhông biết\n".encode("utf-8")
+

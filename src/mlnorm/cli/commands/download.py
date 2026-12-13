@@ -1,4 +1,4 @@
-"""download subcommand — download UFAL checkpoints or managed resources from the Hugging Face Hub."""
+"""download subcommand — download UFAL checkpoints (and managed data resources, when a release provides them) from the Hugging Face Hub."""
 
 from __future__ import annotations
 
@@ -27,11 +27,15 @@ def _add_download_args(parser: argparse.ArgumentParser) -> None:
     )
     group.add_argument(
         "--backend", type=str, default=None,
-        help="Download model/tokenizer for a backend (e.g. 'ufal')",
+        help="Download the checkpoints and tokenizer of a backend. "
+             "Supported: ufal",
     )
     parser.add_argument(
         "--lang", type=str, nargs="+", default=None,
-        help="Language(s) to download models for (used with --backend)",
+        help="Language(s) whose default UFAL checkpoints to download "
+             "(with --backend; default: all). The id, vi, ja, ko and th "
+             "checkpoints are not downloaded by this command: they are "
+             "fetched on first use",
     )
     parser.add_argument(
         "--force", action="store_true",
@@ -108,8 +112,10 @@ def _download_backend(args: argparse.Namespace) -> None:
         _download_ufal(args)
     elif backend in ("llm-huggingface", "llm-hf"):
         print(
-            "LLM HuggingFace models are user-specified (no fixed registry). "
-            "Use: transformers-cli download <model_name>",
+            "Error: the huggingface LLM provider is not supported in mlnorm "
+            "0.1, and mlnorm downloads no LLM models. The supported providers, "
+            "openai and local, use the model served by their endpoint. "
+            "Nothing was downloaded.",
             file=sys.stderr,
         )
         sys.exit(1)

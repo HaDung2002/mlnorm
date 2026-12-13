@@ -520,10 +520,12 @@ class PlainTextIO(DatasetIO):
     def write(self, src_path: str, dst_path: str, records: list[TextRecord]) -> None:
         mapping = {r.index: r.text for r in records}
         os.makedirs(os.path.dirname(dst_path) or ".", exist_ok=True)
+        # The source may start with a UTF-8 BOM (utf-8-sig drops it); the
+        # output is plain UTF-8 without one, whatever the input had.
         with open(src_path, "r", encoding="utf-8-sig") as f:
             lines = f.readlines()
 
-        with open(dst_path, "w", encoding="utf-8-sig") as f:
+        with open(dst_path, "w", encoding="utf-8") as f:
             for idx, line in enumerate(lines):
                 if idx in mapping:
                     f.write(mapping[idx] + "\n")

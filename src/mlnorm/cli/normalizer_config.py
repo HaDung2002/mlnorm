@@ -138,53 +138,66 @@ def add_normalizer_arguments(
     distinguish "not provided" from "explicitly set".
     """
     # -- Core arguments (always present) --
+    # Help states the support level of each choice in this release:
+    # "Experimental" (available, not settled) or "Not supported in 0.1"
+    # (kept in the code, outside the supported scope).
     parser.add_argument("--lang", type=_lang_code, required=required,
-                        help="Language code (e.g. en, vi), or auto to "
-                             "detect it (required)")
+                        help="Language code, e.g. en or vi (required). "
+                             "Experimental: auto detects the language "
+                             "(needs the auto extra)")
     parser.add_argument("--bias", type=float, default=None,
                         help="Conservativeness bias")
     parser.add_argument("--casing", type=str,
-                        choices=["faithful", "restore"], default=None)
+                        choices=["faithful", "restore"], default=None,
+                        help="Output casing: faithful (no extra casing "
+                             "restoration). Experimental: restore")
     parser.add_argument("--batch-size", type=int, default=None,
                         help="Batch size for model inference (default: 32)")
     parser.add_argument("--device", type=str, default=None,
                         help="Torch device (cpu, cuda)")
     parser.add_argument("--model-path", type=str, default=None,
-                        help="Path to model checkpoint (overrides default "
-                             "for the language)")
+                        help="UFAL checkpoint for --lang: a Hugging Face "
+                             "repo id or a local directory, used instead of "
+                             "the profile's checkpoint (e.g. "
+                             "hadung1802/ufal-vi)")
     parser.add_argument("--enhance", action="store_true", default=None,
-                        help="Apply rule-based cleanup after postprocessing")
+                        help="Experimental: apply rule-based cleanup after "
+                             "postprocessing")
     parser.add_argument("--backend", type=_backend_name, required=required,
                         default=None,
-                        help="Normalization backend: mfr, ufal, llm or "
-                             "cascade (required)")
+                        help="Normalization backend: mfr, ufal or llm "
+                             "(required). Experimental: cascade")
     parser.add_argument("--backend-config", type=str, default=None,
                         help="Path to backend config YAML file (needs PyYAML: "
-                             "the llm and llm-huggingface extras install it, "
-                             "for other backends the yaml extra)")
+                             "the llm extra installs it, for other backends "
+                             "the yaml extra)")
 
     # -- Merge repair --
     if FeatureSet.MERGE_REPAIR in feature_set:
         parser.add_argument("--merge-repair", action="store_true",
                             default=None,
-                            help="Enable merge-repair heuristic")
+                            help="Experimental: enable the merge-repair "
+                                 "heuristic")
 
     # -- Dictionary validation --
     if FeatureSet.DICT_VALIDATION in feature_set:
         parser.add_argument("--dict-validation", action="store_true",
                             default=None,
-                            help="Enable Tier-1 dictionary validation "
-                                 "(requires --enhance)")
+                            help="Not supported in 0.1: dictionary "
+                                 "validation of UFAL output (turns on "
+                                 "--enhance)")
         parser.add_argument("--dict-path", type=str, default=None,
-                            help="Path to dictionary JSONL file "
-                                 "(auto-detected if not set)")
+                            help="Not supported in 0.1: dictionary JSONL "
+                                 "file for --dict-validation")
         parser.add_argument("--freq-path", type=str, default=None,
-                            help="Path to wortschatz *-words.txt file "
-                                 "(auto-detected if not set)")
+                            help="Not supported in 0.1: word-frequency file "
+                                 "(*-words.txt) for --dict-validation")
         parser.add_argument("--lambda-freq", type=float, default=None,
-                            help="Dictionary reranking weight (default: 0.5)")
+                            help="Not supported in 0.1: dictionary reranking "
+                                 "weight for --dict-validation (default: 0.5)")
         parser.add_argument("--oov-penalty", type=float, default=None,
-                            help="Penalty for out-of-vocabulary words "
+                            help="Not supported in 0.1: out-of-vocabulary "
+                                 "penalty for --dict-validation "
                                  "(default: -5.0)")
 
     # -- Abstention --
@@ -321,11 +334,11 @@ def validate_config(config: NormalizerConfig) -> None:
 # ---------------------------------------------------------------------------
 
 _YAML_INSTALL = "pip install mlnorm[yaml]"
-# The LLM extras declare PyYAML themselves (the CLI configures LLM only
-# through --backend-config), so an LLM user is pointed at the extra they need
-# anyway rather than at a second one.
-_YAML_INSTALL_LLM = ("pip install mlnorm[llm] (or mlnorm[llm-huggingface] "
-                     "for the huggingface provider)")
+# The llm extra declares PyYAML itself (the CLI configures LLM only through
+# --backend-config), so an LLM user is pointed at the extra they need anyway
+# rather than at a second one. (llm-huggingface also carries PyYAML, but its
+# provider is not supported in 0.1, so it is not suggested.)
+_YAML_INSTALL_LLM = "pip install mlnorm[llm]"
 
 
 def load_yaml_file(path: str, flag: str, *, install: str = _YAML_INSTALL):

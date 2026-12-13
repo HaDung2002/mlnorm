@@ -29,9 +29,10 @@ def _add_normalize_args(parser: argparse.ArgumentParser, required: bool = True) 
                              "more work per GPU/API call at the cost of "
                              "memory; 1 disables batching.")
     parser.add_argument("--document", action="store_true",
-                        help="Treat the input lines as one continuous "
-                             "document, so backends that support document "
-                             "context can use neighbouring sentences")
+                        help="Not supported in 0.1: treat the input lines as "
+                             "one continuous document, so a backend with "
+                             "document context (LLM string mode) can use "
+                             "neighbouring sentences")
     parser.add_argument("--manifest", type=str, default=None,
                         help="Write a run manifest JSON file recording "
                              "resource versions used")

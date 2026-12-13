@@ -11,6 +11,7 @@ import argparse
 import dataclasses
 import json
 import sys
+from types import ModuleType
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -376,6 +377,12 @@ class TestCommandPreflight:
         assert nz is not None
 
     @staticmethod
+    def _sdk_importable(monkeypatch):
+        """Let the preflight import the openai SDK, installed or not: an empty
+        module, undone after the test, with no client to build."""
+        monkeypatch.setitem(sys.modules, "openai", ModuleType("openai"))
+
+    @staticmethod
     def _llm_config(tmp_path, **cfg):
         import json as _json
         path = tmp_path / "llm.yaml"
@@ -389,8 +396,9 @@ class TestCommandPreflight:
          "provider"),
         ({"provider": "openai", "model": "m"}, "context_window_tokens"),
     ], ids=["no-provider", "no-limits"])
-    def test_normalize_reports_an_unusable_llm_config(self, tmp_path, capsys,
-                                                       cfg, needs):
+    def test_normalize_reports_an_unusable_llm_config(self, tmp_path, monkeypatch,
+                                                       capsys, cfg, needs):
+        self._sdk_importable(monkeypatch)
         argv = ["mlnorm", "normalize", "--lang", "en", "--backend", "llm",
                 "--backend-config", self._llm_config(tmp_path, **cfg),
                 "--input", str(tmp_path / "never-read.txt")]
@@ -401,9 +409,11 @@ class TestCommandPreflight:
         err = capsys.readouterr().err
         assert needs in err and "Traceback" not in err
 
-    def test_token_level_dataset_checks_token_mode_needs(self, tmp_path, capsys):
+    def test_token_level_dataset_checks_token_mode_needs(self, tmp_path, monkeypatch,
+                                                         capsys):
         """--token-level goes through normalize_tokens(), so a ``mode: string``
         config is checked for what token mode needs."""
+        self._sdk_importable(monkeypatch)
         data = tmp_path / "in"
         data.mkdir()
         (data / "a.conllu").write_text("# text = u\n1\tu\t_\t_\t_\t_\t_\t_\t_\t_\n\n",
@@ -1288,6 +1298,7 @@ class TestYamlDependencyForBackendConfig:
         err = capsys.readouterr().err
         assert code == 2 and "--backend-config requires pyyaml" in err.lower()
         assert names in err and not_names not in err and "Traceback" not in err
+        assert "llm-huggingface" not in err      # an extra 0.1 does not support
 
     def test_dict_build_config_without_pyyaml_names_the_yaml_extra(
             self, tmp_path, capsys):
@@ -1515,3 +1526,77 @@ class TestEvaluateOutputCollision:
                       "--mode", "string", "--manifest", str(files["gold"]), "--json"])
         assert exc.value.code == 2 and files["gold"].read_bytes() == gold_before
         assert "--manifest and --gold name the same file" in capsys.readouterr().err
+
+
+class TestHelpStatesSupportLevel:
+    """Help says what 0.1 supports: an experimental choice is marked
+    "Experimental", an unsupported one "Not supported in 0.1". Checked per
+    option rather than as a snapshot of the whole help text."""
+
+    @staticmethod
+    def _help(parser: argparse.ArgumentParser, flag: str) -> str:
+        [action] = [a for a in parser._actions if flag in a.option_strings]
+        return action.help
+
+    @pytest.fixture
+    def shared(self) -> argparse.ArgumentParser:
+        p = argparse.ArgumentParser()
+        add_normalizer_arguments(p, FeatureSet.NORMALIZE, required=False)
+        return p
+
+    @pytest.mark.parametrize("flag, label", [
+        ("--lang", "Experimental: auto"),
+        ("--backend", "Experimental: cascade"),
+        ("--casing", "Experimental: restore"),
+        ("--enhance", "Experimental:"),
+        ("--merge-repair", "Experimental:"),
+    ])
+    def test_experimental_choices_are_marked(self, shared, flag, label):
+        assert label in self._help(shared, flag)
+
+    def test_backend_help_lists_cascade_only_as_experimental(self, shared):
+        supported, experimental = self._help(shared, "--backend").split("Experimental:")
+        assert all(name in supported for name in ("mfr", "ufal", "llm"))
+        assert "cascade" not in supported and "cascade" in experimental
+
+    @pytest.mark.parametrize("flag", [
+        "--dict-validation", "--dict-path", "--freq-path", "--lambda-freq",
+        "--oov-penalty",
+    ])
+    def test_dict_validation_options_are_not_supported(self, shared, flag):
+        text = self._help(shared, flag)
+        assert text.startswith("Not supported in 0.1")
+        # Nothing suggests the files are found (or fetched) automatically.
+        assert "auto-detect" not in text
+
+    def test_backend_config_help_does_not_offer_the_unsupported_extra(self, shared):
+        assert "llm-huggingface" not in self._help(shared, "--backend-config")
+
+    def test_document_is_not_supported(self):
+        p = argparse.ArgumentParser()
+        _cmd_normalize._add_normalize_args(p, required=False)
+        assert self._help(p, "--document").startswith("Not supported in 0.1")
+
+    def test_vlsp_txt_is_experimental(self):
+        p = argparse.ArgumentParser()
+        _cmd_dataset._add_normalize_dataset_args(p)
+        assert "Experimental: vlsp-txt" in self._help(p, "--file-format")
+
+    def test_llm_huggingface_download_says_it_is_not_supported(self, monkeypatch, capsys):
+        # Past the network-policy gate, so the backend branch is reached; it
+        # downloads nothing either way.
+        monkeypatch.setenv("MLNORM_NETWORK_POLICY", "auto")
+        assert _run_cli(["download", "--backend", "llm-huggingface"]) == 1
+        err = capsys.readouterr().err
+        assert "not supported" in err and "Nothing was downloaded" in err
+        assert "transformers-cli" not in err
+
+    def test_usage_examples_in_the_cli_docstring_parse(self):
+        import importlib
+        import shlex
+        doc = importlib.import_module("mlnorm.cli.main").__doc__
+        examples = [line.strip() for line in doc.splitlines()
+                    if line.strip().startswith("mlnorm ")]
+        assert examples
+        for line in examples:
+            _parse(shlex.split(line)[1:])     # argparse exits on a bad example
