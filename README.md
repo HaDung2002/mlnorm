@@ -120,18 +120,22 @@ On Linux, the default PyTorch build from PyPI includes CUDA libraries and is lar
 
 ### Versions tested
 
-The ranges in `pyproject.toml` are lower bounds, not a list of tested versions. MLNorm 0.1 has been checked with:
+The ranges in `pyproject.toml` are lower bounds, not a list of tested versions. As of December 14, 2026, `mlnorm-kit` 0.1.0 built from commit `8c3f08f` has been checked in the following Linux environments:
 
-| Package | Versions |
-|---------|----------|
-| Python | 3.10 (clean installs of the wheel and source distribution; offline test suite), 3.12 (UFAL and LLM evaluation runs) |
-| huggingface_hub | 0.36.2, 2.7.0 |
-| PyYAML | 6.0.3, 6.0.4 |
-| torch | 2.6.0 |
-| transformers | 4.51.3 (offline test suite), 5.9.0 (UFAL evaluation runs, tests) |
-| openai | 2.41.1 |
+| Package | Local CI: offline tests and wheel/sdist quickstarts | Installed-package smoke: wheel from TestPyPI |
+|---------|--------------------------------------------------|---------------------------------------------|
+| Python | 3.10, 3.11, 3.12 | 3.10.22, in a separate Conda environment |
+| huggingface_hub | 2.7.0 | 2.7.0 |
+| PyYAML | 6.0.4 | 6.0.4 |
+| torch | 2.14.1+cpu (Python 3.10); 2.15.0+cpu (Python 3.11–3.12) | 2.14.1+cpu |
+| transformers | 5.20.2 (Python 3.10); 5.27.1 (Python 3.11–3.12) | 5.20.2 |
+| openai | 3.68.0 | 3.68.0 |
 
-Other versions within the declared ranges, and Python 3.11, have not been tested.
+Local CI passed all 13 jobs: six core/extras test jobs, one build job, and six wheel/sdist installation jobs. Tests and quickstarts run offline without downloading model weights or making paid API requests.
+
+The TestPyPI installation was exercised outside the source checkout: MFR text, batch and token-slot APIs and the text CLI; dictionary building/verification; CSV and CoNLL-U dataset I/O; UFAL's English text and token-slot CLIs on CPU with a cached checkpoint; and OpenAI `gpt-6-luna` through the token-slot CLI and text/batch Python API, both using token mode. `evaluate` and `compare` were also checked with small synthetic oracle-mode fixtures. Real model smoke tests used a few English examples; they do not establish quality across all supported languages or checkpoints.
+
+Earlier evaluation/development runs on previous commits used torch 2.6.0, transformers 4.51.3/5.9.0, openai 2.41.1, huggingface_hub 0.36.2 and PyYAML 6.0.3. Those historical results are separate from the package checks above. Other versions or combinations within the declared bounds have not all been tested.
 
 ## Quick start (offline, MFR)
 
