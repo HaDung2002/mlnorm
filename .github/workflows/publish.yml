@@ -1,0 +1,307 @@
+name: Publish
+
+# Publishes to PyPI the distributions that a successful CI run built and tested.
+# Nothing is built here. The workflow runs only when someone starts it, and it
+# uploads only when "publish" is ticked; otherwise it stops after the checks.
+#
+# The upload uses PyPI Trusted Publishing, without a token or password. The
+# publisher on PyPI names this repository, this file (publish.yml) and the
+# environment "pypi", so renaming any of them breaks the upload.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ci_run_id:
+        description: "CI run to take the files from: the number in its URL, .../actions/runs/NUMBER"
+        required: true
+        type: string
+      tag:
+        description: "Release tag on the commit of that run, e.g. v0.1.0 (may stay empty for a check, required to publish)"
+        required: false
+        type: string
+        default: ""
+      publish:
+        description: "Upload to PyPI (unticked: run the checks only)"
+        required: false
+        type: boolean
+        default: false
+
+run-name: "${{ inputs.publish && 'Publish' || 'Check' }} the distributions of CI run ${{ inputs.ci_run_id }}"
+
+permissions: {}
+
+defaults:
+  run:
+    # Naming bash also turns on pipefail.
+    shell: bash
+
+jobs:
+  check:
+    name: Check the CI run and its distributions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read # the CI run, its jobs and its artifact
+      contents: read # the tag, and pyproject.toml of the tested commit
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      version: ${{ steps.source.outputs.version }}
+      tag: ${{ steps.source.outputs.tag }}
+      checksums: ${{ steps.distributions.outputs.checksums }}
+    steps:
+      # Inputs reach the script through the environment, never as part of it, and
+      # are checked before they are used or printed.
+      - name: Check the CI run, the tag and the version
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+          TAG: ${{ inputs.tag }}
+          PUBLISH: ${{ inputs.publish }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tomllib
+
+          REPOSITORY = os.environ["GITHUB_REPOSITORY"]
+          BRANCH = os.environ["DEFAULT_BRANCH"]
+          RUN_ID = os.environ["CI_RUN_ID"].strip()
+          TAG = os.environ["TAG"].strip()
+          PUBLISH = os.environ["PUBLISH"] == "true"
+
+          # The jobs of ci.yml: change this list together with its matrix.
+          PYTHONS = ("3.10", "3.11", "3.12")
+          JOBS = {f"Tests (Python {python}, {kind})" for python in PYTHONS for kind in ("core", "extras")}
+          JOBS |= {"Build and check the distributions"}
+          JOBS |= {f"Installed {kind} (Python {python})" for python in PYTHONS for kind in ("wheel", "sdist")}
+
+
+          def check(ok, message):
+              if not ok:
+                  print(f"::error::{message}")
+                  sys.exit(1)
+
+
+          def api(path, raw=False):
+              command = ["gh", "api", f"repos/{REPOSITORY}/{path}"]
+              if raw:
+                  command += ["--header", "Accept: application/vnd.github.raw+json"]
+              done = subprocess.run(command, capture_output=True, text=True)
+              check(done.returncode == 0, f"GitHub API, {path}: {done.stderr.strip()}")
+              return done.stdout if raw else json.loads(done.stdout)
+
+
+          check(re.fullmatch(r"[0-9]{1,20}", RUN_ID), "ci_run_id must be the number of a CI run")
+          check(re.fullmatch(r"(v[0-9][0-9A-Za-z.]{0,40})?", TAG), "tag must look like v0.1.0")
+          check(TAG or not PUBLISH, "publishing needs the release tag")
+          check(os.environ["GITHUB_REF"] == f"refs/heads/{BRANCH}", f"start this workflow from {BRANCH}")
+
+          # The run: this repository's ci.yml on the default branch, never a pull
+          # request or a fork, finished, with every job successful.
+          run = api(f"actions/runs/{RUN_ID}")
+          where = f"CI run {RUN_ID}"
+          check(run["path"].split("@")[0] == ".github/workflows/ci.yml", f"run {RUN_ID} is not a run of ci.yml")
+          for key in ("repository", "head_repository"):
+              check((run[key] or {}).get("full_name") == REPOSITORY, f"{where}: its {key} is not {REPOSITORY}")
+          check(run["event"] in ("push", "workflow_dispatch"), f"{where} was started by {run['event']}")
+          check(run["head_branch"] == BRANCH, f"{where} did not run on {BRANCH}")
+          check((run["status"], run["conclusion"]) == ("completed", "success"),
+                f"{where} is {run['status']}, conclusion {run['conclusion']}")
+          commit = run["head_sha"]
+          check(re.fullmatch(r"[0-9a-f]{40}", commit), f"{where} has no commit")
+
+          jobs = api(f"actions/runs/{RUN_ID}/jobs?filter=latest&per_page=100")["jobs"]
+          missing = sorted(JOBS - {job["name"] for job in jobs})
+          check(not missing, f"{where} lacks the job(s) {', '.join(missing)}")
+          failed = sorted(job["name"] for job in jobs if job["conclusion"] != "success")
+          check(not failed, f"{where}: not successful: {', '.join(failed)}")
+
+          artifacts = [item for item in api(f"actions/runs/{RUN_ID}/artifacts?per_page=100")["artifacts"]
+                       if item["name"] == "distributions"]
+          check(len(artifacts) == 1, f"{where} has {len(artifacts)} artifacts named distributions, expected one")
+          check(not artifacts[0]["expired"],
+                f"the distributions of {where} have expired; run CI again and use the new run")
+
+          # The version is the one in pyproject.toml of the tested commit.
+          project = tomllib.loads(api(f"contents/pyproject.toml?ref={commit}", raw=True))["project"]
+          version = project["version"]
+          check(project["name"] == "mlnorm-kit", "pyproject.toml of the tested commit names another distribution")
+          check(re.fullmatch(r"[0-9][0-9A-Za-z.]{0,40}", version), "pyproject.toml has an unexpected version")
+
+          # A lightweight tag points at the commit itself, an annotated tag at a
+          # tag object that points at it.
+          tag_text = "not given, so not checked"
+          if TAG:
+              check(TAG == f"v{version}", f"the tag is {TAG}, but the tested commit has version {version}")
+              target = api(f"git/ref/tags/{TAG}")["object"]
+              kind = "lightweight" if target["type"] == "commit" else "annotated"
+              for _ in range(5):
+                  if target["type"] != "tag":
+                      break
+                  target = api(f"git/tags/{target['sha']}")["object"]
+              check((target["type"], target["sha"]) == ("commit", commit),
+                    f"tag {TAG} points at {target['sha']}, but {where} tested {commit}")
+              tag_text = f"`{TAG}` ({kind}), on the tested commit"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"run_id={RUN_ID}\ncommit={commit}\nversion={version}\ntag={TAG}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(f"### mlnorm-kit {version}\n\n| | |\n|---|---|\n"
+                      f"| CI run | [{RUN_ID}]({run['html_url']}), attempt {run['run_attempt']}, "
+                      f"{len(jobs)} jobs successful |\n"
+                      f"| Commit | `{commit}` |\n| Tag | {tag_text} |\n\n")
+          print(f"{where}: {len(jobs)} jobs successful, commit {commit}, version {version}, tag {tag_text}")
+          PY
+
+      - name: Download the distributions of that run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributions
+          path: ci-artifact
+          run-id: ${{ steps.source.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      # The two packages go to verified/packages, the only directory that is
+      # uploaded to PyPI; the checksums and the commit stay beside it.
+      - name: Check the distributions
+        id: distributions
+        env:
+          COMMIT: ${{ steps.source.outputs.commit }}
+          VERSION: ${{ steps.source.outputs.version }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          python3 - <<'PY'
+          import email
+          import hashlib
+          import os
+          import pathlib
+          import re
+          import shutil
+          import sys
+          import tarfile
+          import zipfile
+
+          VERSION = os.environ["VERSION"]
+          source, verified = pathlib.Path("ci-artifact"), pathlib.Path("verified")
+          wheel = f"mlnorm_kit-{VERSION}-py3-none-any.whl"
+          sdist = f"mlnorm_kit-{VERSION}.tar.gz"
+          packages, evidence = {wheel, sdist}, {"SHA256SUMS", "SOURCE_COMMIT"}
+
+
+          def check(ok, message):
+              if not ok:
+                  print(f"::error::{message}")
+                  sys.exit(1)
+
+
+          found = {path.name for path in source.iterdir()}
+          check(found == packages | evidence,
+                f"the artifact holds {sorted(found)}, expected {sorted(packages | evidence)}")
+          check((source / "SOURCE_COMMIT").read_text(encoding="utf-8").strip() == os.environ["COMMIT"],
+                "SOURCE_COMMIT is not the commit of the CI run")
+
+          listed = {}
+          for line in (source / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+              match = re.fullmatch(r"([0-9a-f]{64}) [ *](\S+)", line)
+              check(match and match[2] not in listed, "SHA256SUMS has an unexpected line")
+              listed[match[2]] = match[1]
+          check(set(listed) == packages, f"SHA256SUMS lists {sorted(listed)}, expected {sorted(packages)}")
+          for name, digest in listed.items():
+              check(hashlib.sha256((source / name).read_bytes()).hexdigest() == digest,
+                    f"{name} does not have the checksum in SHA256SUMS")
+
+          with zipfile.ZipFile(source / wheel) as archive:
+              wheel_metadata = archive.read(f"mlnorm_kit-{VERSION}.dist-info/METADATA")
+          with tarfile.open(source / sdist) as archive:
+              sdist_metadata = archive.extractfile(f"mlnorm_kit-{VERSION}/PKG-INFO").read()
+          for name, data in ((wheel, wheel_metadata), (sdist, sdist_metadata)):
+              metadata = email.message_from_bytes(data)
+              check((metadata["Name"], metadata["Version"]) == ("mlnorm-kit", VERSION),
+                    f"{name} says it is {metadata['Name']} {metadata['Version']}")
+
+          for folder, names in (("packages", packages), ("evidence", evidence)):
+              (verified / folder).mkdir(parents=True)
+              for name in names:
+                  shutil.copyfile(source / name, verified / folder / name)
+
+          checksums = "".join(f"{listed[name]}  {name}\n" for name in sorted(listed))
+          result = ("All checks passed. The upload job comes next."
+                    if os.environ["PUBLISH"] == "true" else "All checks passed. Nothing was uploaded.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"checksums<<END_OF_CHECKSUMS\n{checksums}END_OF_CHECKSUMS\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(f"```\n{checksums}```\n\n{result}\n")
+          print(checksums + result)
+          PY
+
+      - name: Keep the checked distributions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-distributions
+          path: verified
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+  publish:
+    name: Upload to PyPI
+    needs: check
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # One upload at a time; a second one waits instead of cancelling the first.
+    concurrency:
+      group: publish-to-pypi
+      cancel-in-progress: false
+    environment:
+      name: pypi
+      url: https://pypi.org/project/mlnorm-kit/${{ needs.check.outputs.version }}/
+    permissions:
+      id-token: write # the identity that PyPI Trusted Publishing checks; nothing else
+    steps:
+      - name: Download the checked distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-distributions
+          path: verified
+
+      - name: Confirm that they are the files that were checked
+        env:
+          CHECKSUMS: ${{ needs.check.outputs.checksums }}
+        run: |
+          printf '%s\n' "$CHECKSUMS" > checksums.txt
+          test "$(grep -c . checksums.txt)" -eq 2
+          test "$(find verified/packages -mindepth 1 | wc -l)" -eq 2
+          cd verified/packages
+          sha256sum --check --strict ../../checksums.txt
+
+      # skip-existing stays off: PyPI never replaces a file, and a version that is
+      # already there must fail instead of looking like a success.
+      - name: Upload
+        id: upload
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: verified/packages/
+
+      - name: Report the result
+        if: ${{ !cancelled() }}
+        env:
+          OUTCOME: ${{ steps.upload.outcome }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+          TAG: ${{ needs.check.outputs.tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+          CHECKSUMS: ${{ needs.check.outputs.checksums }}
+        run: |
+          {
+            echo "### Upload of mlnorm-kit $VERSION to PyPI: $OUTCOME"
+            echo
+            echo "Tag \`$TAG\`, commit \`$COMMIT\`."
+            echo '```'
+            printf '%s\n' "$CHECKSUMS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

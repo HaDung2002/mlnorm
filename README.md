@@ -8,7 +8,7 @@ MLNorm turns noisy user-generated text into its normalized form — for example 
 
 MLNorm normalizes raw text (a string, a batch, or a file with one text per line) as well as pre-tokenized data, where every input token gets exactly one output and record identity and order are kept. It can also score predictions against gold annotations.
 
-MLNorm 0.1.0 is not yet published on PyPI. Install it from the source repository or from a built wheel ([Installation](#installation)). The distribution is named `mlnorm-kit`; the Python package you import and the command you run are both `mlnorm`.
+This README describes MLNorm 0.1.0. The distribution is named `mlnorm-kit`; the Python package you import and the command you run are both `mlnorm` ([Installation](#installation)).
 
 ## Contents
 
@@ -32,6 +32,15 @@ MLNorm 0.1.0 is not yet published on PyPI. Install it from the source repository
 | MFR | Supported | All 17 profiles | A normalization dictionary you build with `mlnorm dict-build` (none is shipped) |
 | UFAL | Supported | All 17 profiles: twelve by default, `id`, `vi`, `ja`, `ko`, `th` with explicit configuration ([UFAL](#ufal)) | The `ufal` extra; checkpoints are downloaded from the Hugging Face Hub |
 | LLM | Supported in **token mode** with the `openai` and `local` (OpenAI-compatible) providers | All 17 profiles | The `llm` extra, a model, an endpoint, an API key if needed, and the model's token limits |
+
+The 17 profiles are 15 languages and two code-switched varieties. For every backend, support also depends on the kind of input ([Raw text and pre-tokenized input](#raw-text-and-pre-tokenized-input)):
+
+| Input | `ja`, `ko`, `th` | The other 14 profiles |
+|---|---|---|
+| Token slots (pre-tokenized) | Supported | Supported |
+| Raw text | Experimental: the segmentation has not been verified | Supported |
+
+Support means that a profile works as documented, not that its output is equally good. Quality differs between languages, backends and models, and has not been reviewed by hand for each language ([Known limitations](#known-limitations)).
 
 Every normalization names its language and its backend: there is no default backend and, unless you opt into detection, no language guessing.
 
@@ -59,11 +68,12 @@ A profile sets the tokenizer and casing for a language and names its UFAL checkp
 | ko | Korean | ko_eojeol | No | [`hadung1802/ufal-ko`](https://huggingface.co/hadung1802/ufal-ko) | Select the checkpoint and declare its convention |
 | th | Thai | thai_newmm | No | [`hadung1802/ufal-th`](https://huggingface.co/hadung1802/ufal-th) | Select the checkpoint and declare its convention |
 
-`iden` and `trde` are code-switched varieties: choose them explicitly, since nothing detects code-switching for you. Raw Japanese and Thai text needs a segmenter extra (`japanese` or `japanese-sudachi`, `thai`); pre-tokenized input does not.
+`iden` and `trde` are code-switched varieties: choose them explicitly, since nothing detects code-switching for you. Raw text in Japanese, Korean and Thai is experimental; for Japanese and Thai it also needs a segmenter extra (`japanese` or `japanese-sudachi`, `thai`). Pre-tokenized input needs no segmenter.
 
 ### Experimental
 
 Available, but not yet settled or validated:
+- **raw-text input in Japanese, Korean and Thai** (`ja`, `ko`, `th`) with any backend, because the segmentation has not been verified ([Known limitations](#known-limitations)); token slots in these languages are supported;
 - the **cascade** backend, which chains backends by confidence thresholds that are not calibrated across backends;
 - language detection with `lang="auto"` / `--lang auto` (`auto` extra), which is unreliable on short, noisy or code-switched text;
 - `--enhance`, `--merge-repair` and `--casing restore` (Python: `enhance=`, `merge_repair=`, `casing="restore"`);
@@ -84,20 +94,28 @@ These remain in the code but are outside the supported scope of this release:
 
 MLNorm 0.1 supports **Linux** with **Python 3.10–3.12**. macOS and Python 3.13 are untested; Windows is not supported (run checkpoints rely on POSIX file locking).
 
-From the source repository:
+Install the distribution `mlnorm-kit` with the extras for the backend you use:
+
+```bash
+python -m pip install 'mlnorm-kit[yaml]'         # MFR, with YAML files for the command line
+python -m pip install 'mlnorm-kit[ufal,yaml]'    # UFAL; for a CPU-only machine, see below
+python -m pip install 'mlnorm-kit[llm]'          # LLM; includes YAML support
+```
+
+`python -m pip install mlnorm-kit` installs the core package alone. It is enough for MFR from Python. The command line reads backend settings from a YAML file, which needs the `yaml` or `llm` extra.
+
+To install from the source repository instead:
 
 ```bash
 git clone https://github.com/HaDung2002/mlnorm.git
 cd mlnorm
-python -m pip install .             # core: the MFR backend
-python -m pip install '.[ufal]'     # add extras as needed, e.g. the UFAL backend
+python -m pip install '.[yaml]'     # or other extras, as above
 ```
 
-From a built wheel (for example one attached to a release):
+Or from a wheel file:
 
 ```bash
-python -m pip install ./mlnorm_kit-0.1.0-py3-none-any.whl
-python -m pip install './mlnorm_kit-0.1.0-py3-none-any.whl[llm]'
+python -m pip install './mlnorm_kit-0.1.0-py3-none-any.whl[yaml]'
 ```
 
 The core package depends only on `huggingface_hub`. Extras:
@@ -108,15 +126,21 @@ The core package depends only on `huggingface_hub`. Extras:
 | `llm` | LLM backend for OpenAI-compatible APIs (OpenAI SDK), with PyYAML for `--backend-config` | Supported |
 | `yaml` | PyYAML for `--backend-config` and `dict-build --config` without an LLM extra | Supported |
 | `eval` | sacrebleu, for chrF in `evaluate --mode string` | Supported |
-| `thai`, `japanese`, `japanese-sudachi` | Segmenters for raw Thai and Japanese text | Supported for installation; see [Known limitations](#known-limitations) |
+| `thai`, `japanese`, `japanese-sudachi` | Segmenters for raw Thai and Japanese text; token slots do not need them | Experimental; see [Known limitations](#known-limitations) |
 | `auto` | langdetect, for `lang="auto"` | Experimental |
 | `llm-huggingface` | In-process Hugging Face models for the LLM backend | Not supported in 0.1 |
 | `all` | `ufal`, `llm`, `auto`, `thai`, `japanese`, plus accelerate | — |
 | `dev` | pytest, pytest-cov, jsonschema, sacrebleu (for running the tests) | — |
 
-On Linux, the default PyTorch build from PyPI includes CUDA libraries and is large; install a CPU-only PyTorch first if you do not need a GPU.
+On Linux, the default PyTorch build from PyPI includes CUDA libraries and is large. If you do not need a GPU, install the CPU-only build from the PyTorch index before the `ufal` extra:
 
-`Normalizer.check_requirements()` names any missing extra before work starts; `mlnorm normalize` runs it automatically. The message names the extra with its distribution, for example `pip install mlnorm-kit[llm]`. Until `mlnorm-kit` is on PyPI, install that extra from the checkout (`'.[llm]'`) or from the wheel, as above.
+```bash
+python -m pip install --upgrade pip    # older versions, such as 23.0.1, can fail on this index
+python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+python -m pip install 'mlnorm-kit[ufal,yaml]'
+```
+
+`Normalizer.check_requirements()` names any missing extra before work starts; `mlnorm normalize` runs it automatically. The message names the extra with its distribution, for example `pip install mlnorm-kit[llm]`. If you installed from a checkout or a wheel file, install the same extra from there (`'.[llm]'`).
 
 ### Versions tested
 
@@ -131,15 +155,17 @@ The ranges in `pyproject.toml` are lower bounds, not a list of tested versions. 
 | transformers | 5.20.2 (Python 3.10); 5.27.1 (Python 3.11–3.12) | 5.20.2 |
 | openai | 3.68.0 | 3.68.0 |
 
-Local CI passed all 13 jobs: six core/extras test jobs, one build job, and six wheel/sdist installation jobs. Tests and quickstarts run offline without downloading model weights or making paid API requests.
+Local CI passed all 13 jobs: six core/extras test jobs, one build job, and six wheel/sdist installation jobs. Tests and quickstarts run offline without downloading model weights or making paid API requests. The same 13 jobs also passed on GitHub Actions for commit `30672c0`, which differs from `8c3f08f` only in this README; the dependency versions in the table are those of the local run.
 
-The TestPyPI installation was exercised outside the source checkout: MFR text, batch and token-slot APIs and the text CLI; dictionary building/verification; CSV and CoNLL-U dataset I/O; UFAL's English text and token-slot CLIs on CPU with a cached checkpoint; and OpenAI `gpt-6-luna` through the token-slot CLI and text/batch Python API, both using token mode. `evaluate` and `compare` were also checked with small synthetic oracle-mode fixtures. Real model smoke tests used a few English examples; they do not establish quality across all supported languages or checkpoints.
+CI starts from an empty cache, so it skips the seven tests that need the real ByT5 tokenizers. They passed separately on Python 3.10 and 3.12 with the versions above.
+
+The TestPyPI installation was exercised outside the source checkout: MFR text, batch and token-slot APIs and the text CLI; dictionary building/verification; CSV and CoNLL-U dataset I/O; UFAL's English text and token-slot CLIs on CPU with a cached checkpoint; and OpenAI `gpt-6-luna` through the token-slot CLI and text/batch Python API, both using token mode. `evaluate` and `compare` were also checked with small synthetic oracle-mode fixtures, and the conversion script in [Evaluation](#evaluation) with a two-sentence MFR example. The five fine-tuned checkpoints (`id`, `vi`, `ja`, `ko`, `th`) were run through the token-slot CLI on CPU: on 15 sentences (824 slots), the output was identical to that of earlier reference runs. These checks show that the installed package works on small samples. They do not establish output quality for any language, and they do not cover raw-text segmentation for `ja`, `ko` and `th`.
 
 Earlier evaluation/development runs on previous commits used torch 2.6.0, transformers 4.51.3/5.9.0, openai 2.41.1, huggingface_hub 0.36.2 and PyYAML 6.0.3. Those historical results are separate from the package checks above. Other versions or combinations within the declared bounds have not all been tested.
 
 ## Quick start (offline, MFR)
 
-The MFR backend needs no network access, model or extra. Build a small dictionary from annotated data in the MultiLexNorm format — one `raw<TAB>normalized` pair per line, a blank line between sentences — and normalize with it:
+The MFR backend needs no network access and no model. The command-line examples read a YAML file, so install the `yaml` extra first (`python -m pip install 'mlnorm-kit[yaml]'`). Build a small dictionary from annotated data in the MultiLexNorm format — one `raw<TAB>normalized` pair per line, a blank line between sentences — and normalize with it:
 
 ```bash
 printf 'u\tyou\nr\tare\nlate\tlate\n\nwanna\twant to\ngo\tgo\n\n' > train.norm
@@ -301,7 +327,7 @@ mlnorm normalize-tokens --lang vi --backend ufal --model-path hadung1802/ufal-vi
     --input vi.tokens.jsonl --output vi.norm.jsonl
 ```
 
-**`ja`, `ko` and `th`.** Select the checkpoint and declare its convention for the pinned revision in the backend configuration:
+**`ja`, `ko` and `th`.** Select the checkpoint and declare its convention for the pinned revision in the backend configuration. The command line needs the `yaml` extra to read this file:
 
 ```yaml
 # ufal-ja.yaml — for ko or th, use that checkpoint and its revision (table below)
@@ -411,6 +437,7 @@ mlnorm compare --gold test.norm --pred mfr:pred_mfr.norm ufal:pred_ufal.norm
 - The default `--mode oracle` reports token-level LAI, accuracy, ERR, precision, recall and F1.
 - `--mode string` compares whole sentences: exact match, CER, and chrF with the `eval` extra.
 - `--json` prints the metrics as one JSON document.
+- Text is compared exactly as it is in the files. `evaluate` and `compare` apply no case folding and no Unicode normalization, so a composed and a decomposed form of the same character count as different. The LLM backend returns the model's answers in the composed form (NFC).
 
 **From token-slot output.** To score `normalize-tokens` output:
 1. Write the gold file's raw tokens as JSONL records, each with its own `sentence_idx`.
@@ -499,7 +526,8 @@ A copy already installed (under `MLNORM_RESOURCES_DIR` if set, otherwise in the 
 
 ## Known limitations
 
-- **Segmentation.** Raw-text input in Japanese, Korean and Thai goes through a segmenter: fugashi/UniDic, falling back to SudachiPy, for `ja`; whitespace (eojeol) for `ko`; PyThaiNLP `newmm` for `th`. Its agreement with the tokenization of the training data has not been verified yet. When your data already follows that tokenization, prefer pre-tokenized input.
+- **No manual review per language.** MLNorm 0.1 has had no systematic manual review of its output by speakers of each language, and quality is not equal across languages. Output from one `gpt-6-luna` configuration was screened with automatic checks and compared with annotated data. That screening found content errors, such as words rewritten in another script, and it cannot find every error; it says nothing about other models or settings. Review a sample for your language and data before relying on the output.
+- **Raw text in Japanese, Korean and Thai is experimental.** It goes through a segmenter: fugashi/UniDic, falling back to SudachiPy, for `ja`; whitespace (eojeol) for `ko`; PyThaiNLP `newmm` for `th`. Its agreement with the tokenization of the training data has not been verified. Prefer token slots when your data is already tokenized that way.
 - **What a resume does not check yet.** A `mlnorm normalize-tokens` checkpoint records the `--backend-config` file as written. An MFR dictionary is recorded by its path, not its content, and a cascade's stages without their defaults or their dictionaries' content. An LLM run started from the Python API does not record the Normalizer options (`bias`, `casing`, `abstain_below`, ...). Keep these unchanged between a failed attempt and its resume, or start a new run. The run manifest records the SHA-256 of each MFR dictionary as it was loaded.
 - **Abstention.** `--abstain-below` and `--abstain-margin` (Python: `abstain_below`, `abstain_margin`) keep a token unchanged when the backend's score is low. Scores are on each backend's own scale, so a threshold does not carry over from one backend to another.
 
@@ -567,7 +595,7 @@ mlnorm dict-verify build/normdict --strict
 The tests live in the repository only; they are not part of the installed package or of its source distribution. From the repository root:
 
 ```bash
-python -m pip install -e '.[dev,auto,ufal,llm,yaml]'
+python -m pip install -e '.[dev,auto,ufal,llm,yaml]' httpx    # some LLM tests import httpx themselves
 MLNORM_NETWORK_POLICY=offline HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 pytest tests/
 ```
 
@@ -579,7 +607,7 @@ MLNORM_NETWORK_POLICY=offline HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 pytest tes
 
 ## License
 
-MLNorm is released under the MIT License — see [LICENSE](LICENSE). The MIT License covers MLNorm's own code only. It does not cover the models or data listed below, which come with their own terms.
+MLNorm is released under the MIT License — see [LICENSE](https://github.com/HaDung2002/mlnorm/blob/main/LICENSE). The MIT License covers MLNorm's own code only. It does not extend to the third-party code, models and data named below, whose terms are set by their owners.
 
 ## Third-party resources
 
@@ -593,4 +621,4 @@ MLNorm does not bundle model weights or datasets. The resources below are downlo
 | Annotated data, dictionaries and vocabulary lists (e.g. MultiLexNorm, Wortschatz, Hunspell) | MFR dictionaries, evaluation | Provided by you | Their publishers' terms; check them before redistributing anything built from them |
 | LLM models | LLM backend | Chosen and accessed by you | The model provider's terms |
 
-Parts of MLNorm's evaluation and postprocessing code are adapted from the code of the ÚFAL MultiLexNorm 2021 system. Python dependencies are installed separately under their own licenses.
+Parts of MLNorm's evaluation, postprocessing and UFAL inference code are adapted from the code of the ÚFAL MultiLexNorm 2021 system by David Samuel and Milan Straka ([ufal/multilexnorm2021](https://github.com/ufal/multilexnorm2021)). The Apache-2.0 declaration in the table is for the model checkpoints, not for that code. Python dependencies are installed separately under their own licenses.
