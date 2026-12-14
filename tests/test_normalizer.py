@@ -169,7 +169,7 @@ class TestNormalizerInit:
             nz.normalize("")
 
     @pytest.mark.skipif(importlib.util.find_spec("langdetect") is None,
-                        reason="needs langdetect: pip install 'mlnorm[auto]'")
+                        reason="needs langdetect: pip install 'mlnorm-kit[auto]'")
     def test_lang_auto_detects_language(self):
         """lang='auto' detects the language from the input text."""
         nz = Normalizer(lang="auto", backend="ufal")
@@ -1010,7 +1010,7 @@ class TestCheckRequirements:
         """A missing segmenter is reported before any work starts."""
         nz = Normalizer(lang="th", backend="mfr")
         with patch.dict("sys.modules", {"pythainlp.tokenize": None}):
-            with pytest.raises(ImportError, match=r"mlnorm\[thai\]"):
+            with pytest.raises(ImportError, match=r"mlnorm-kit\[thai\]"):
                 nz.check_requirements()
 
     def test_whitespace_language_passes(self):
@@ -1019,5 +1019,5 @@ class TestCheckRequirements:
     def test_explicit_lang_overrides_default(self):
         nz = Normalizer(lang="en", backend="mfr")
         with patch.dict("sys.modules", {"pythainlp.tokenize": None}):
-            with pytest.raises(ImportError, match=r"mlnorm\[thai\]"):
+            with pytest.raises(ImportError, match=r"mlnorm-kit\[thai\]"):
                 nz.check_requirements(lang="th")

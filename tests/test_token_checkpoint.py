@@ -771,7 +771,7 @@ _KEYS = ["sk-test-FIRST-STAGE-KEY-NOT-TO-BE-RECORDED",
 
 def _cascade_cli(files, monkeypatch):
     """normalize-tokens with a cascade whose LLM stage has an inline key."""
-    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm-kit[yaml]'")
     import mlnorm.backends.llm.backend as backend_module
     _sdk_importable(monkeypatch)
     made = []

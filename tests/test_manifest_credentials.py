@@ -122,7 +122,7 @@ def test_clean_config_keeps_its_checksum(run, tmp_path):
 ], ids=["user-info", "query-key", "both"])
 def test_an_endpoint_carrying_credentials_is_refused_and_not_recorded(run, endpoint):
     """Refused while the backend is built: no output, no manifest, key not printed."""
-    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm-kit[yaml]'")
     r = run(f"provider: local\nmodel: m\nendpoint: {endpoint}\ncache: none\n{LIMITS}")
     assert r["code"] == 2
     assert "contains credentials" in r["printed"]
@@ -133,7 +133,7 @@ def test_an_endpoint_carrying_credentials_is_refused_and_not_recorded(run, endpo
 
 def test_the_manifest_still_strips_endpoint_credentials(tmp_path):
     """The snapshot itself stays defensive, for a config read without a backend."""
-    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm-kit[yaml]'")
     path = tmp_path / "llm.yaml"
     path.write_text(f"provider: local\nmodel: m\n"
                     f"endpoint: http://user:{KEY}@localhost:9999/v1?key={KEY}#{KEY}\n"
@@ -171,7 +171,7 @@ def test_the_run_records_the_endpoint_it_used(run, tmp_path, monkeypatch):
     OPENAI_BASE_URL says, and the trace and the checkpoint name that address.
     The manifest keeps the file as written.
     """
-    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm-kit[yaml]'")
     from mlnorm.llm_trace import load_trace
     monkeypatch.setenv("OPENAI_BASE_URL", "http://elsewhere.example/v1")
     r = run(f"provider: openai\nmodel: gpt-x\ncache: none\n{LIMITS}",
@@ -188,7 +188,7 @@ def test_the_run_records_the_endpoint_it_used(run, tmp_path, monkeypatch):
 
 
 def test_local_without_an_endpoint_is_refused_and_nothing_is_recorded(run):
-    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm-kit[yaml]'")
     r = run(f"provider: local\nmodel: m\ncache: none\n{LIMITS}")
     assert r["code"] == 2
     assert "provider 'local' needs an explicit endpoint" in r["printed"]
@@ -366,7 +366,7 @@ _AUTH_CASES = [("normalize", "token"), ("normalize", "string"),
 
 @pytest.mark.parametrize("command, mode", _AUTH_CASES)
 def test_an_authentication_error_is_useful_and_keeps_the_key_out(cli, command, mode):
-    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm-kit[yaml]'")
     r = cli(command, _Rejecting(),
             f"provider: openai\nmodel: gpt-x\nmode: {mode}\napi_key: {KEY}\n"
             f"on_reject: copy\ncache: none\n{LIMITS}")
@@ -390,7 +390,7 @@ def test_an_sdk_error_wrapped_by_mlnorm_is_not_printed_through_its_cause(cli, co
     After the retries mlnorm raises its own error from the SDK's: its message
     is shown, the SDK's (chained, and quoting the key) is not.
     """
-    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm-kit[yaml]'")
     r = cli(command, _Unreachable(),
             f"provider: openai\nmodel: gpt-x\nmax_retries: 1\ncache: none\n{LIMITS}")
     assert r["code"] != 0
@@ -453,7 +453,7 @@ class _RaisingResourceTyped(LlmProvider):
 @pytest.mark.parametrize("command", ["normalize", "normalize-dataset",
                                      "normalize-dataset-token-level", "normalize-tokens"])
 def test_a_provider_error_of_a_resource_type_is_filtered_too(cli, command, kind):
-    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm-kit[yaml]'")
     r = cli(command, _RaisingResourceTyped(_resource_typed_errors()[kind]),
             f"provider: openai\nmodel: gpt-x\ncache: none\n{LIMITS}")
     assert r["code"] != 0
@@ -471,7 +471,7 @@ def test_a_provider_error_of_a_resource_type_is_filtered_too(cli, command, kind)
 @pytest.mark.parametrize("command", ["normalize", "normalize-dataset"])
 def test_a_missing_dictionary_is_still_reported_by_name(tmp_path, capsys, command):
     """A real missing resource keeps its message: mlnorm found it missing."""
-    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm-kit[yaml]'")
     from mlnorm.cli import main
     missing = tmp_path / "missing" / "en.normdict.json"
     code, err = _run_resource_command(main, tmp_path, capsys, command, "mfr",
@@ -483,8 +483,8 @@ def test_a_missing_dictionary_is_still_reported_by_name(tmp_path, capsys, comman
 
 @pytest.mark.parametrize("command", ["normalize", "normalize-dataset"])
 def test_a_missing_ufal_checkpoint_is_still_reported_by_name(tmp_path, capsys, command):
-    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
-    pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[ufal]'")
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm-kit[yaml]'")
+    pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[ufal]'")
     from mlnorm.cli import main
     missing = tmp_path / "missing-checkpoint"
     code, err = _run_resource_command(main, tmp_path, capsys, command, "ufal",

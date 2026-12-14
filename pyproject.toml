@@ -3,7 +3,7 @@ requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "mlnorm"
+name = "mlnorm-kit"  # the import package and the command are both "mlnorm"
 version = "0.1.0"
 description = "Multilingual Lexical Normalization Toolkit — end-to-end raw-string to normalized-string pipeline for 17 language varieties"
 readme = "README.md"
@@ -58,7 +58,7 @@ thai = ["pythainlp>=3.0"]
 japanese = ["fugashi>=1.1", "unidic-lite>=1.0"]
 japanese-sudachi = ["sudachipy>=0.6", "sudachidict-core>=20220729"]
 all = [
-    "mlnorm[ufal,llm,auto,thai,japanese]",
+    "mlnorm-kit[ufal,llm,auto,thai,japanese]",
     "accelerate>=0.20",
 ]
 dev = [

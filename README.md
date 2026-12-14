@@ -8,7 +8,7 @@ MLNorm turns noisy user-generated text into its normalized form — for example 
 
 MLNorm normalizes raw text (a string, a batch, or a file with one text per line) as well as pre-tokenized data, where every input token gets exactly one output and record identity and order are kept. It can also score predictions against gold annotations.
 
-MLNorm 0.1.0 is not yet published on PyPI. Install it from the source repository or from a built wheel ([Installation](#installation)).
+MLNorm 0.1.0 is not yet published on PyPI. Install it from the source repository or from a built wheel ([Installation](#installation)). The distribution is named `mlnorm-kit`; the Python package you import and the command you run are both `mlnorm`.
 
 ## Contents
 
@@ -96,8 +96,8 @@ python -m pip install '.[ufal]'     # add extras as needed, e.g. the UFAL backen
 From a built wheel (for example one attached to a release):
 
 ```bash
-python -m pip install ./mlnorm-0.1.0-py3-none-any.whl
-python -m pip install './mlnorm-0.1.0-py3-none-any.whl[llm]'
+python -m pip install ./mlnorm_kit-0.1.0-py3-none-any.whl
+python -m pip install './mlnorm_kit-0.1.0-py3-none-any.whl[llm]'
 ```
 
 The core package depends only on `huggingface_hub`. Extras:
@@ -116,7 +116,7 @@ The core package depends only on `huggingface_hub`. Extras:
 
 On Linux, the default PyTorch build from PyPI includes CUDA libraries and is large; install a CPU-only PyTorch first if you do not need a GPU.
 
-`Normalizer.check_requirements()` names any missing extra before work starts; `mlnorm normalize` runs it automatically.
+`Normalizer.check_requirements()` names any missing extra before work starts; `mlnorm normalize` runs it automatically. The message names the extra with its distribution, for example `pip install mlnorm-kit[llm]`. Until `mlnorm-kit` is on PyPI, install that extra from the checkout (`'.[llm]'`) or from the wheel, as above.
 
 ### Versions tested
 
@@ -503,6 +503,7 @@ A copy already installed (under `MLNORM_RESOURCES_DIR` if set, otherwise in the 
 
 These changes affect code, configurations or checkpoints written for development versions of MLNorm:
 
+- **Distribution name.** Earlier builds were installed as `mlnorm`; the distribution is now `mlnorm-kit`. Imports and the `mlnorm` command are unchanged. pip treats the two names as different packages, but both install the same `mlnorm` files, so remove the old one first: `python -m pip uninstall mlnorm`.
 - **No default backend.** Earlier versions used UFAL when no backend was named. `Normalizer("en")` becomes `Normalizer("en", backend="ufal")`; CLI commands gain `--backend ufal`.
 - **LLM configuration.**
   - `provider` and `model` are required, and token mode is the default.

@@ -29,8 +29,8 @@ def offline(monkeypatch):
 
 @pytest.fixture
 def mock_sdk():
-    httpx = pytest.importorskip("httpx", reason="needs httpx (installed with openai): pip install 'mlnorm[llm]'")
-    openai = pytest.importorskip("openai", reason="needs openai: pip install 'mlnorm[llm]'")
+    httpx = pytest.importorskip("httpx", reason="needs httpx (installed with openai): pip install 'mlnorm-kit[llm]'")
+    openai = pytest.importorskip("openai", reason="needs openai: pip install 'mlnorm-kit[llm]'")
     clients = []
 
     def attach(provider, seen, *, finish="stop", refusal=None, missing=False):

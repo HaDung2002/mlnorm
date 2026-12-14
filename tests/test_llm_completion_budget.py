@@ -174,8 +174,8 @@ class TestOpenAIAdapter:
 
     @staticmethod
     def _provider(body, seen):
-        httpx = pytest.importorskip("httpx", reason="needs httpx (installed with openai): pip install 'mlnorm[llm]'")
-        openai = pytest.importorskip("openai", reason="needs openai: pip install 'mlnorm[llm]'")
+        httpx = pytest.importorskip("httpx", reason="needs httpx (installed with openai): pip install 'mlnorm-kit[llm]'")
+        openai = pytest.importorskip("openai", reason="needs openai: pip install 'mlnorm-kit[llm]'")
 
         def handler(request):
             seen.append(json.loads(request.content))
@@ -419,7 +419,7 @@ class TestHuggingFaceAdapter:
             None, None, "no usable limit in model/tokenizer metadata")
 
     def test_prompt_count_is_exactly_what_generate_receives(self):
-        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[llm-huggingface]'")
+        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[llm-huggingface]'")
         provider = _hf_provider()
         system, user = "sys", json.dumps({"sentences": [
             {"sid": 0, "context": [[0, "u"]], "targets": [{"id": 0, "src": "u"}]}]})
@@ -432,7 +432,7 @@ class TestHuggingFaceAdapter:
         assert json.loads(response.text)["items"][0]["out"] == "you"
 
     def test_budget_exhausted_without_eos_is_truncated(self):
-        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[llm-huggingface]'")
+        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[llm-huggingface]'")
         provider = _hf_provider()
         user = json.dumps({"sentences": [
             {"sid": 0, "context": [[0, "u"]], "targets": [{"id": 0, "src": "u"}]}]})
@@ -526,8 +526,8 @@ class TestCompletionGate:
         assert _sources(alignment) == [["fallback", "passthrough", "fallback"]]
 
     def test_real_openai_adapter_truncation_is_rejected_end_to_end(self):
-        httpx = pytest.importorskip("httpx", reason="needs httpx (installed with openai): pip install 'mlnorm[llm]'")
-        openai = pytest.importorskip("openai", reason="needs openai: pip install 'mlnorm[llm]'")
+        httpx = pytest.importorskip("httpx", reason="needs httpx (installed with openai): pip install 'mlnorm-kit[llm]'")
+        openai = pytest.importorskip("openai", reason="needs openai: pip install 'mlnorm-kit[llm]'")
 
         def handler(request):
             user = json.loads(json.loads(request.content)["messages"][1]["content"])
@@ -541,7 +541,7 @@ class TestCompletionGate:
             _nz(provider).normalize_tokens([["internet"]])
 
     def test_real_hf_adapter_end_to_end(self):
-        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[llm-huggingface]'")
+        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[llm-huggingface]'")
         # Limits come from the model itself: no context_window_tokens set.
         model = _FakeModel(positions=_HF_POSITIONS)
         nz = Normalizer(lang="en", backend="llm", backend_config={"model": "Qwen2.5-72B-Instruct",
@@ -553,7 +553,7 @@ class TestCompletionGate:
             assert prompt + new <= _HF_POSITIONS
 
     def test_real_hf_adapter_truncation_is_rejected(self):
-        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[llm-huggingface]'")
+        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[llm-huggingface]'")
         # An answer far longer than the output estimate: generation hits
         # max_new_tokens before its EOS.
         model = _FakeModel(lexicon={"u": "you " * 300}, positions=_HF_POSITIONS)
@@ -948,7 +948,7 @@ class TestBudget:
         assert 32 not in {s["sid"] for r in fake.requests for s in r["sentences"]}
 
     def test_hf_budget_uses_the_real_tokenizer_count(self):
-        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[llm-huggingface]'")
+        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[llm-huggingface]'")
         from mlnorm.backends.llm.prompts import _token_slot_system_prompt
         # One character per token: room for the system prompt and one
         # sentence with its reply, not for all nine.
@@ -1014,8 +1014,8 @@ class TestBudgetPreflight:
         assert backend._provider is None
 
     @pytest.mark.parametrize("provider, sdk, install", [
-        ("openai", "openai", "pip install mlnorm[llm]"),
-        ("local", "openai", "pip install mlnorm[llm]"),
+        ("openai", "openai", "pip install mlnorm-kit[llm]"),
+        ("local", "openai", "pip install mlnorm-kit[llm]"),
         ("anthropic", "anthropic", "pip install anthropic"),
     ])
     @pytest.mark.parametrize("mode", ["token", "string"])
@@ -1054,8 +1054,8 @@ class TestBudgetPreflight:
             backend.check_requirements(force_token_mode=True)
 
     def test_huggingface_preflight_loads_no_model(self, monkeypatch):
-        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[llm-huggingface]'")
-        pytest.importorskip("transformers", reason="needs transformers: pip install 'mlnorm[llm-huggingface]'")
+        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[llm-huggingface]'")
+        pytest.importorskip("transformers", reason="needs transformers: pip install 'mlnorm-kit[llm-huggingface]'")
         _no_client(monkeypatch)
         backend = _llm(provider="huggingface", endpoint=None)
         backend.check_requirements(force_token_mode=True)   # limits come later

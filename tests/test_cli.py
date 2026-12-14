@@ -366,7 +366,7 @@ class TestCommandPreflight:
         config = load_normalizer_config(self._args("th"))
         config = dataclasses.replace(config, backend="mfr")
         with patch.dict(sys.modules, {"pythainlp.tokenize": None}):
-            with pytest.raises(ImportError, match=r"mlnorm\[thai\]"):
+            with pytest.raises(ImportError, match=r"mlnorm-kit\[thai\]"):
                 build_normalizer(config)
 
     def test_preflight_can_be_skipped(self):
@@ -432,7 +432,7 @@ class TestCommandPreflight:
     @pytest.mark.parametrize("command", ["normalize", "normalize-tokens", "normalize-dataset"])
     def test_an_endpoint_carrying_credentials_is_refused_without_repeating_it(
             self, tmp_path, capsys, command):
-        pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+        pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm-kit[yaml]'")
         secret = "SECRET-VALUE-NOT-TO-BE-SHOWN"
         cfg = self._llm_config(
             tmp_path, provider="openai", model="m", context_window_tokens=4096,
@@ -465,7 +465,7 @@ class TestCommandPreflight:
     def test_local_without_an_endpoint_is_refused_before_any_input(
             self, tmp_path, capsys, command, endpoint):
         """L5: provider 'local' has no default endpoint; every LLM command says so first."""
-        pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+        pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm-kit[yaml]'")
         cfg = tmp_path / "llm.yaml"
         cfg.write_text("provider: local\nmodel: m\ncontext_window_tokens: 4096\n"
                        "max_output_tokens: 512\n"
@@ -502,7 +502,7 @@ class TestCommandPreflight:
             with pytest.raises(SystemExit) as exc:
                 cli.main()
         assert exc.value.code == 2
-        assert "mlnorm[thai]" in capsys.readouterr().err
+        assert "mlnorm-kit[thai]" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
@@ -1192,7 +1192,7 @@ class TestCliConfigurationErrors:
         assert code == 0 and out.read_text(encoding="utf-8") == "\n\n"
 
     def test_cascade_does_not_load_a_stage_it_does_not_reach(self, tmp_path, capsys):
-        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[ufal]'")
+        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[ufal]'")
         import json as _json
         table_dir = tmp_path / "tbl"
         table_dir.mkdir()
@@ -1266,7 +1266,7 @@ class TestCliConfigurationErrors:
         if token_level:      # pre-tokenized FORMs: no segmenter is ever run
             assert code == 0 and (tmp_path / "out" / "a.conllu").exists()
         else:                # raw text still needs it, and says which extra
-            assert code == 2 and "mlnorm[thai]" in err
+            assert code == 2 and "mlnorm-kit[thai]" in err
 
 
 def test_trace_help_points_at_the_package_not_a_checkout_script():
@@ -1284,8 +1284,8 @@ class TestYamlDependencyForBackendConfig:
     PyYAML, and a missing PyYAML names the extra the user needs anyway."""
 
     @pytest.mark.parametrize("backend, names, not_names", [
-        ("llm", "mlnorm[llm]", "mlnorm[yaml]"),
-        ("mfr", "mlnorm[yaml]", "mlnorm[llm]"),
+        ("llm", "mlnorm-kit[llm]", "mlnorm-kit[yaml]"),
+        ("mfr", "mlnorm-kit[yaml]", "mlnorm-kit[llm]"),
     ])
     def test_missing_pyyaml_names_the_extra_for_the_backend(
             self, tmp_path, capsys, backend, names, not_names):
@@ -1309,7 +1309,7 @@ class TestYamlDependencyForBackendConfig:
                              "--output", str(tmp_path / "en.normdict.json")])
         err = capsys.readouterr().err
         assert code == 2 and "--config requires pyyaml" in err.lower()
-        assert "mlnorm[yaml]" in err and "Traceback" not in err
+        assert "mlnorm-kit[yaml]" in err and "Traceback" not in err
         assert not (tmp_path / "en.normdict.json").exists()
 
     def test_llm_extras_declare_pyyaml_with_the_yaml_extra_range(self):

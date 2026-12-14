@@ -14,7 +14,7 @@ import tempfile
 import pytest
 
 # The UFAL backend modules imported below need torch.
-torch = pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[ufal]'")
+torch = pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[ufal]'")
 
 from mlnorm.backend import BackendContractError, PredictOptions
 from mlnorm.backends.ufal.backend import UfalBackend

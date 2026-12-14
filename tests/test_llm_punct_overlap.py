@@ -168,7 +168,7 @@ def test_scoping_flags():
     from mlnorm.backends.mfr import MfrBackend
     assert LlmBackend.overlap_aware_reattachment is True
     assert MfrBackend.overlap_aware_reattachment is True
-    ufal = pytest.importorskip("mlnorm.backends.ufal.backend", reason="needs the UFAL backend: pip install 'mlnorm[ufal]'")
+    ufal = pytest.importorskip("mlnorm.backends.ufal.backend", reason="needs the UFAL backend: pip install 'mlnorm-kit[ufal]'")
     assert all(not getattr(cls, "overlap_aware_reattachment", False)
                for cls in vars(ufal).values()
                if isinstance(cls, type) and issubclass(cls, Backend))

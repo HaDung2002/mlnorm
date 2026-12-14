@@ -706,8 +706,8 @@ class Normalizer:
         Verify that this configuration's optional dependencies are installed.
 
         The core package deliberately ships without heavy dependencies, so
-        ``backend="ufal"`` needs ``mlnorm[ufal]`` (PyTorch),
-        ``lang="auto"`` needs ``mlnorm[auto]`` (langdetect), and Thai or
+        ``backend="ufal"`` needs ``mlnorm-kit[ufal]`` (PyTorch),
+        ``lang="auto"`` needs ``mlnorm-kit[auto]`` (langdetect), and Thai or
         Japanese need their segmenters. Calling this first turns "crash
         after reading a 10k-line file" into an immediate, actionable error
         naming the exact install command.

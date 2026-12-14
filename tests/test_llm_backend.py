@@ -663,7 +663,7 @@ class TestEndpointResolution:
 
     def test_the_real_sdk_keeps_the_explicit_base_url(self, monkeypatch):
         """The SDK reads OPENAI_BASE_URL only when no base_url is given (no request is sent)."""
-        pytest.importorskip("openai", reason="needs the openai SDK: pip install 'mlnorm[llm]'")
+        pytest.importorskip("openai", reason="needs the openai SDK: pip install 'mlnorm-kit[llm]'")
         monkeypatch.setenv("OPENAI_BASE_URL", "http://elsewhere.example/v1")
         client = make_provider("openai", "m", api_key="sk-test-not-a-key")._get_client()
         assert str(client.base_url).rstrip("/") == OPENAI_API
@@ -852,8 +852,8 @@ class TestLoopbackHttpClient:
 
     @staticmethod
     def _real_sdk():
-        pytest.importorskip("openai", reason="needs the openai SDK: pip install 'mlnorm[llm]'")
-        pytest.importorskip("httpx", reason="needs httpx (installed with openai): pip install 'mlnorm[llm]'")
+        pytest.importorskip("openai", reason="needs the openai SDK: pip install 'mlnorm-kit[llm]'")
+        pytest.importorskip("httpx", reason="needs httpx (installed with openai): pip install 'mlnorm-kit[llm]'")
 
     @pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
     def test_a_proxy_in_the_environment_does_not_carry_the_request(self, monkeypatch, host):

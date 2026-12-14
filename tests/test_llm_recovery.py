@@ -24,8 +24,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-httpx = pytest.importorskip("httpx", reason="needs httpx (installed with openai): pip install 'mlnorm[llm]'")
-openai = pytest.importorskip("openai", reason="needs openai: pip install 'mlnorm[llm]'")
+httpx = pytest.importorskip("httpx", reason="needs httpx (installed with openai): pip install 'mlnorm-kit[llm]'")
+openai = pytest.importorskip("openai", reason="needs openai: pip install 'mlnorm-kit[llm]'")
 
 from mlnorm.backends.llm import backend as backend_module          # noqa: E402
 from mlnorm.backends.llm.backend import ProviderUnavailableError   # noqa: E402

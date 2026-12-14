@@ -192,7 +192,7 @@ def _tokenize_thai(text: str) -> list[Token]:
     except ImportError:
         raise ImportError(
             "Thai segmentation requires 'pythainlp'. "
-            "Install with: pip install mlnorm[thai] or pip install pythainlp"
+            "Install with: pip install mlnorm-kit[thai] or pip install pythainlp"
         )
 
     words = thai_word_tokenize(text, engine="newmm")
@@ -253,7 +253,7 @@ def _tokenize_japanese(text: str) -> list[Token]:
             raise ImportError(
                 "Japanese segmentation requires 'fugashi' (recommended) "
                 "or 'sudachipy'. "
-                "Install with: pip install mlnorm[japanese] or pip install mlnorm[japanese-sudachi]"
+                "Install with: pip install mlnorm-kit[japanese] or pip install mlnorm-kit[japanese-sudachi]"
             )
 
     # Merge standalone long-vowel marks (ー) back into the preceding token.
@@ -372,7 +372,7 @@ def check_tokenizer_requirements(profile: LangProfile) -> None:
         except ImportError as exc:
             raise ImportError(
                 "Thai segmentation requires 'pythainlp'. "
-                "Install with: pip install mlnorm[thai] or pip install pythainlp"
+                "Install with: pip install mlnorm-kit[thai] or pip install pythainlp"
             ) from exc
     elif profile.tokenizer == "ja_sudachi":
         try:
@@ -384,8 +384,8 @@ def check_tokenizer_requirements(profile: LangProfile) -> None:
                 raise ImportError(
                     "Japanese segmentation requires 'fugashi' (recommended) "
                     "or 'sudachipy'. "
-                    "Install with: pip install mlnorm[japanese] or "
-                    "pip install mlnorm[japanese-sudachi]"
+                    "Install with: pip install mlnorm-kit[japanese] or "
+                    "pip install mlnorm-kit[japanese-sudachi]"
                 ) from exc
 
 

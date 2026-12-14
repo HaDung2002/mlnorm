@@ -279,7 +279,7 @@ class TestUfalBackendReassemble:
 
 # classify_source lives in the inference module, which imports torch.
 @pytest.mark.skipif(importlib.util.find_spec("torch") is None,
-                    reason="needs torch: pip install 'mlnorm[ufal]'")
+                    reason="needs torch: pip install 'mlnorm-kit[ufal]'")
 class TestSourceClassification:
     """Test the classify_source() function and is_passthrough() methods directly."""
 

@@ -21,8 +21,8 @@ import threading
 
 import pytest
 
-pytest.importorskip("jsonschema", reason="needs jsonschema: pip install 'mlnorm[dev]'")
-httpx = pytest.importorskip("httpx", reason="needs httpx (installed with openai): pip install 'mlnorm[llm]'")
+pytest.importorskip("jsonschema", reason="needs jsonschema: pip install 'mlnorm-kit[dev]'")
+httpx = pytest.importorskip("httpx", reason="needs httpx (installed with openai): pip install 'mlnorm-kit[llm]'")
 
 from tests.test_llm_recovery import (  # fixtures also block real sockets
     LEX, completion_rows, no_network, nz_for, server,

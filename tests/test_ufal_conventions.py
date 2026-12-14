@@ -313,7 +313,7 @@ class _FakeModel:
 @pytest.fixture
 def hub(monkeypatch):
     """Fake weights, tokenizer and Hub file reads; records every request."""
-    torch = pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[ufal]'")  # noqa: F841
+    torch = pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[ufal]'")  # noqa: F841
     import huggingface_hub
 
     from mlnorm.backends.ufal import inference
@@ -471,7 +471,7 @@ class TestRuntime:
 
 class TestPreflight:
     def test_api_preflight_refuses_an_undeclared_checkpoint(self):
-        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[ufal]'")
+        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[ufal]'")
         from mlnorm.normalizer import Normalizer
 
         # Pre-tokenized input: the check is about the checkpoint, not the
@@ -481,13 +481,13 @@ class TestPreflight:
 
     @pytest.mark.parametrize("lang", ["iden", "trde"])
     def test_api_preflight_accepts_the_code_switched_profiles(self, lang):
-        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[ufal]'")
+        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[ufal]'")
         from mlnorm.normalizer import Normalizer
 
         Normalizer(lang, backend="ufal").check_requirements()
 
     def test_api_preflight_accepts_an_explicit_selection(self):
-        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[ufal]'")
+        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[ufal]'")
         from mlnorm.normalizer import Normalizer
 
         with pytest.raises(UfalConventionError, match="not enabled"):
@@ -497,7 +497,7 @@ class TestPreflight:
     @pytest.mark.parametrize("lang, needs", [("ja", "no convention is declared"),
                                              ("vi", "not enabled")])
     def test_cli_refuses_before_reading_input(self, tmp_path, capsys, lang, needs):
-        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[ufal]'")
+        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[ufal]'")
         from mlnorm.cli import main
 
         with pytest.raises(SystemExit) as exc:
@@ -560,7 +560,7 @@ class TestDiagnosticMatchesRuntime:
 @pytest.fixture
 def downloader(monkeypatch):
     transformers = pytest.importorskip(
-        "transformers", reason="needs transformers: pip install 'mlnorm[ufal]'")
+        "transformers", reason="needs transformers: pip install 'mlnorm-kit[ufal]'")
     import huggingface_hub
 
     monkeypatch.setenv("MLNORM_NETWORK_POLICY", "auto")
@@ -646,7 +646,7 @@ class TestDownload:
 @pytest.fixture
 def ufal_copy(monkeypatch):
     """UFAL with its real resolver, predicting each token unchanged."""
-    pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[ufal]'")
+    pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[ufal]'")
     from mlnorm.backend import Candidate, TokenPrediction
     from mlnorm.backends.ufal.backend import UfalBackend
 
@@ -817,7 +817,7 @@ class TestCheckpointBinding:
         in its own dict. The backend, its registry and the binding all keep
         the German one: the backend holds a copy taken when it was built.
         """
-        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[ufal]'")
+        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[ufal]'")
         from mlnorm.checkpoint import api_identity
         from mlnorm.normalizer import Normalizer
 
@@ -833,7 +833,7 @@ class TestCheckpointBinding:
 
     def test_a_compatibility_map_changed_after_the_build_is_neither_used_nor_recorded(self):
         """A nested declaration is copied too: changing it afterwards changes nothing."""
-        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[ufal]'")
+        pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[ufal]'")
         from mlnorm.checkpoint import api_identity
         from mlnorm.normalizer import Normalizer
 

@@ -7,8 +7,8 @@ import sqlite3
 
 import pytest
 
-jsonschema = pytest.importorskip("jsonschema", reason="needs jsonschema: pip install 'mlnorm[dev]'")
-httpx = pytest.importorskip("httpx", reason="needs httpx (installed with openai): pip install 'mlnorm[llm]'")
+jsonschema = pytest.importorskip("jsonschema", reason="needs jsonschema: pip install 'mlnorm-kit[dev]'")
+httpx = pytest.importorskip("httpx", reason="needs httpx (installed with openai): pip install 'mlnorm-kit[llm]'")
 
 from tests.test_llm_recovery import (  # fixtures also block real sockets
     LEX, answer as answer_src, completion_rows, no_network, nz_for, server,

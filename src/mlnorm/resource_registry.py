@@ -36,6 +36,26 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+#: The name of the distribution that installs mlnorm. The import package and
+#: the command are both ``mlnorm``.
+DISTRIBUTION_NAME = "mlnorm-kit"
+
+
+def installed_version() -> Optional[str]:
+    """
+    The version recorded by the installed distribution, or None when mlnorm
+    runs from source that is not installed under :data:`DISTRIBUTION_NAME`.
+
+    Earlier builds were installed as ``mlnorm``. That name is not looked up:
+    such an install may sit next to this one and describe other code.
+    """
+    try:
+        from importlib.metadata import version
+        return version(DISTRIBUTION_NAME)
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
 # Pattern for a full hex commit hash (40 hex chars)
 _COMMIT_HASH_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -731,7 +751,11 @@ class RunManifest:
 
     def populate_packages(self) -> None:
         """Capture versions of key packages."""
-        for pkg in ("mlnorm", "transformers", "torch", "huggingface_hub",
+        # Recorded under "mlnorm", the key manifests have always used.
+        own_version = installed_version()
+        if own_version is not None:
+            self.python_packages["mlnorm"] = own_version
+        for pkg in ("transformers", "torch", "huggingface_hub",
                      "sacrebleu", "accelerate"):
             try:
                 from importlib.metadata import version
@@ -779,11 +803,7 @@ def get_current_manifest() -> RunManifest:
         _current_manifest = RunManifest()
         _current_manifest.populate_packages()
         _current_manifest.populate_lockfile_digest()
-        try:
-            from importlib.metadata import version
-            _current_manifest.toolkit_version = version("mlnorm")
-        except Exception:
-            _current_manifest.toolkit_version = "unknown"
+        _current_manifest.toolkit_version = installed_version() or "unknown"
     return _current_manifest
 
 

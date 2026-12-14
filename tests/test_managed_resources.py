@@ -179,7 +179,7 @@ def test_download_help_says_they_are_not_provided(capsys):
 
 def test_ufal_checkpoints_still_download(hub, monkeypatch, capsys):
     transformers = pytest.importorskip(
-        "transformers", reason="needs transformers: pip install 'mlnorm[ufal]'")
+        "transformers", reason="needs transformers: pip install 'mlnorm-kit[ufal]'")
     tokenizers = []
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained",
                         lambda repo, **kw: tokenizers.append((repo, kw["revision"])))
@@ -248,7 +248,7 @@ def test_dict_build_names_the_flag_instead_of_downloading(hub, tmp_path, capsys,
 
 
 def test_dict_build_config_without_a_directory_fails_cleanly(hub, tmp_path, capsys):
-    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm[yaml]'")
+    pytest.importorskip("yaml", reason="needs PyYAML: pip install 'mlnorm-kit[yaml]'")
     train = _write_norm(tmp_path / "train.norm")
     config = tmp_path / "build.yaml"
     config.write_text(json.dumps({"sources": {

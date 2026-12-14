@@ -465,7 +465,7 @@ class LlmBackend(Backend):
                 raise ImportError(
                     "The 'openai' package is required for the "
                     f"'{provider}' provider. Install it with: "
-                    "pip install mlnorm[llm]"
+                    "pip install mlnorm-kit[llm]"
                 ) from exc
         elif provider == "anthropic":
             try:
@@ -482,7 +482,7 @@ class LlmBackend(Backend):
             except ImportError as exc:
                 raise ImportError(
                     "The HuggingFace provider requires torch and transformers. "
-                    "Install them with: pip install mlnorm[llm-huggingface]"
+                    "Install them with: pip install mlnorm-kit[llm-huggingface]"
                 ) from exc
         if token_mode:
             self._require_configured_token_limits()

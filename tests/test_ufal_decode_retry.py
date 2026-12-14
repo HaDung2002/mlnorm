@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-torch = pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[ufal]'")
-pytest.importorskip("transformers", reason="needs transformers: pip install 'mlnorm[ufal]'")
+torch = pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[ufal]'")
+pytest.importorskip("transformers", reason="needs transformers: pip install 'mlnorm-kit[ufal]'")
 
 from mlnorm.backend import BackendContractError
 from mlnorm.backends.ufal.backend import UfalBackend

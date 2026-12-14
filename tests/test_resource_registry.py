@@ -9,6 +9,7 @@ from unittest import mock
 import pytest
 from mlnorm.resource_registry import (
     DEFAULT_LOCKFILE_NAME,
+    DISTRIBUTION_NAME,
     KNOWN_DATA_RESOURCES,
     LOCKFILE_SCHEMA_VERSION,
     RESOURCE_REPO_ID,
@@ -518,3 +519,81 @@ class TestRunManifest:
         m2 = get_current_manifest()
         assert m1 is not m2
         reset_manifest()
+
+
+# ---------------------------------------------------------------------------
+# Distribution name
+# ---------------------------------------------------------------------------
+
+class TestDistributionName:
+    """
+    mlnorm is distributed as ``mlnorm-kit``; the import package and the command
+    stay ``mlnorm``. Versions come from the distribution's metadata, and a
+    build still installed under the former name is never asked instead.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _fresh_manifest(self):
+        reset_manifest()
+        yield
+        reset_manifest()
+
+    @staticmethod
+    def _installed(monkeypatch, versions: dict) -> list:
+        """Make only *versions* installed; return the names looked up."""
+        import importlib.metadata
+        asked = []
+
+        def version(name):
+            asked.append(name)
+            if name not in versions:
+                raise importlib.metadata.PackageNotFoundError(name)
+            return versions[name]
+        monkeypatch.setattr(importlib.metadata, "version", version)
+        return asked
+
+    def test_recorded_versions_come_from_the_distribution(self, monkeypatch):
+        from mlnorm.cli.commands.normalize_tokens import _version
+        asked = self._installed(monkeypatch, {"mlnorm-kit": "9.9.9", "mlnorm": "0.0.1"})
+        manifest = get_current_manifest()
+        assert manifest.toolkit_version == "9.9.9"
+        assert manifest.python_packages["mlnorm"] == "9.9.9"      # the recorded key is unchanged
+        assert _version() == "9.9.9"
+        assert "mlnorm" not in asked
+
+    def test_the_former_name_is_not_a_fallback(self, monkeypatch):
+        from mlnorm.cli.commands.normalize_tokens import _version
+        asked = self._installed(monkeypatch, {"mlnorm": "0.0.1"})
+        manifest = get_current_manifest()
+        assert manifest.toolkit_version == "unknown"
+        assert "mlnorm" not in manifest.python_packages
+        assert _version() is None
+        assert "mlnorm-kit" in asked and "mlnorm" not in asked
+
+    def test_pyproject_renames_the_distribution_only(self):
+        pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        try:
+            import tomllib
+        except ImportError:          # Python < 3.11
+            tomllib = pytest.importorskip("tomli", reason="needs tomli on Python < 3.11")
+        project = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]
+        assert project["name"] == DISTRIBUTION_NAME == "mlnorm-kit"
+        assert project["scripts"] == {"mlnorm": "mlnorm.cli:main"}
+        # An extra that includes others names this distribution, not another one.
+        own = [requirement for extra in project["optional-dependencies"].values()
+               for requirement in extra if requirement.startswith("mlnorm")]
+        assert own and all(requirement.startswith("mlnorm-kit[") for requirement in own)
+
+    def test_install_hints_name_the_distribution(self):
+        import re
+
+        import mlnorm
+        former = re.compile(r"pip install [\"']?mlnorm(?!-kit)|(?<![\w.-])mlnorm\[[a-z]")
+        assert former.search("pip install mlnorm[llm]") and former.search("needs mlnorm[ufal]")
+        assert not former.search("pip install 'mlnorm-kit[llm]'")
+        package = Path(mlnorm.__file__).parent
+        stale = [f"{path.relative_to(package)}:{number}"
+                 for path in sorted(package.rglob("*.py"))
+                 for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+                 if former.search(line)]
+        assert stale == []

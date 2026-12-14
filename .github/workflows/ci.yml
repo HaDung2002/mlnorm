@@ -284,8 +284,10 @@ jobs:
                   sys.exit(1)
 
 
-          wheel_name = f"mlnorm-{version}-py3-none-any.whl"
-          sdist_name = f"mlnorm-{version}.tar.gz"
+          # File names use the distribution name "mlnorm-kit" with "-" as "_";
+          # the package inside is still "mlnorm".
+          wheel_name = f"mlnorm_kit-{version}-py3-none-any.whl"
+          sdist_name = f"mlnorm_kit-{version}.tar.gz"
           same("files built", (path.name for path in dist.iterdir()), (wheel_name, sdist_name))
           finish()
 
@@ -305,7 +307,7 @@ jobs:
                        for name in ("LICENSE", "MANIFEST.in", "README.md", "pyproject.toml")}
 
           # Wheel: the tracked package files, the license and generated metadata.
-          info = f"mlnorm-{version}.dist-info"
+          info = f"mlnorm_kit-{version}.dist-info"
           in_wheel = {path.removeprefix("src/"): data for path, data in source.items()}
           in_wheel[f"{info}/licenses/LICENSE"] = top_level["LICENSE"]
           generated = {f"{info}/{name}" for name in
@@ -313,11 +315,11 @@ jobs:
           same("wheel", wheel, in_wheel.keys() | generated)
 
           # Sdist: the same package files, the top-level files and generated metadata.
-          root = f"mlnorm-{version}/"
+          root = f"mlnorm_kit-{version}/"
           in_sdist = {root + path: data for path, data in {**source, **top_level}.items()}
           generated = {root + "PKG-INFO", root + "setup.cfg"}
           same("sdist",
-               (name for name in sdist if not name.startswith(root + "src/mlnorm.egg-info/")),
+               (name for name in sdist if not name.startswith(root + "src/mlnorm_kit.egg-info/")),
                in_sdist.keys() | generated)
 
           for label, found, expected in (("wheel", wheel, in_wheel), ("sdist", sdist, in_sdist)):
@@ -344,7 +346,7 @@ jobs:
           for label, data in (("wheel METADATA", wheel[f"{info}/METADATA"]),
                               ("sdist PKG-INFO", sdist[root + "PKG-INFO"])):
               metadata = email.message_from_string(data.decode("utf-8"))
-              for field, expected in (("Name", project["name"]), ("Version", version),
+              for field, expected in (("Name", "mlnorm-kit"), ("Version", version),
                                       ("Summary", project["description"]),
                                       ("Requires-Python", project["requires-python"]),
                                       ("License-Expression", project["license"]),
@@ -428,8 +430,8 @@ jobs:
         run: |
           unset PYTHONPATH PYTHONHOME
           case "$DISTRIBUTION" in
-            wheel) files=("$RUNNER_TEMP"/dist/mlnorm-*.whl) ;;
-            sdist) files=("$RUNNER_TEMP"/dist/mlnorm-*.tar.gz) ;;
+            wheel) files=("$RUNNER_TEMP"/dist/mlnorm_kit-*.whl) ;;
+            sdist) files=("$RUNNER_TEMP"/dist/mlnorm_kit-*.tar.gz) ;;
             *) echo "::error::unknown distribution '$DISTRIBUTION'"; exit 1 ;;
           esac
           test "${#files[@]}" -eq 1
@@ -463,11 +465,12 @@ jobs:
           import urllib.parse
 
           import mlnorm
+          from mlnorm.resource_registry import get_current_manifest
 
           venv = pathlib.Path(os.environ["RUNNER_TEMP"], "venv").resolve()
           site_packages = pathlib.Path(sysconfig.get_path("purelib")).resolve()
           module = pathlib.Path(mlnorm.__file__).resolve()
-          installed = importlib.metadata.distribution("mlnorm")
+          installed = importlib.metadata.distribution("mlnorm-kit")
           origin = json.loads(installed.read_text("direct_url.json"))
           print("python: ", sys.executable)
           print("mlnorm: ", module)
@@ -482,6 +485,10 @@ jobs:
           name = urllib.parse.unquote(origin["url"]).rsplit("/", 1)[-1]
           assert name == os.environ["INSTALLED_FILE"], name
           assert installed.version == mlnorm.__version__, installed.version
+          owners = set(importlib.metadata.packages_distributions()["mlnorm"])
+          assert owners == {"mlnorm-kit"}, owners
+          recorded = get_current_manifest().toolkit_version
+          assert recorded == installed.version, recorded
           PY
 
       - name: Show the help screens
@@ -539,9 +546,11 @@ jobs:
           {"sentence_idx": 40, "doc": "b", "tokens": ["late", "u", "u"]}
           JSONL
           mlnorm normalize-tokens --lang en --backend mfr --backend-config mfr.yaml \
-            --input posts.tokens.jsonl --output posts.norm.jsonl --require-ids
+            --input posts.tokens.jsonl --output posts.norm.jsonl --require-ids \
+            --manifest posts.manifest.json
           cat posts.norm.jsonl
           python - <<'PY'
+          import importlib.metadata
           import json
 
           with open("posts.norm.jsonl", encoding="utf-8") as f:
@@ -551,6 +560,10 @@ jobs:
               {"sentence_idx": 12, "doc": "b", "tokens": ["want to", "go", "?"]},
               {"sentence_idx": 40, "doc": "b", "tokens": ["late", "you", "you"]},
           ], records
+          with open("posts.manifest.json", encoding="utf-8") as f:
+              manifest = json.load(f)
+          assert manifest["ok"] is True
+          assert manifest["mlnorm_version"] == importlib.metadata.version("mlnorm-kit"), manifest
           PY
 
       # Plain UTF-8 output without a byte order mark, whether or not the input

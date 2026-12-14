@@ -366,7 +366,7 @@ class OpenAIProvider(LlmProvider):
             except ImportError:
                 raise ImportError(
                     "The 'openai' package is required for the OpenAI/local provider. "
-                    "Install it with: pip install mlnorm[llm]"
+                    "Install it with: pip install mlnorm-kit[llm]"
                 )
             # Always explicit: the address the cache and checkpoint record is
             # the one requests go to, whatever OPENAI_BASE_URL says.

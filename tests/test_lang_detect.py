@@ -21,7 +21,7 @@ from mlnorm.lang_detect import (
 #: functions inside it; the code-switching rules and mappings need neither.
 needs_langdetect = pytest.mark.skipif(
     importlib.util.find_spec("langdetect") is None,
-    reason="needs langdetect: pip install 'mlnorm[auto]'",
+    reason="needs langdetect: pip install 'mlnorm-kit[auto]'",
 )
 
 

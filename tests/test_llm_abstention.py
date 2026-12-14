@@ -24,8 +24,8 @@ import socket
 
 import pytest
 
-httpx = pytest.importorskip("httpx", reason="needs httpx (installed with openai): pip install 'mlnorm[llm]'")
-openai = pytest.importorskip("openai", reason="needs openai: pip install 'mlnorm[llm]'")
+httpx = pytest.importorskip("httpx", reason="needs httpx (installed with openai): pip install 'mlnorm-kit[llm]'")
+openai = pytest.importorskip("openai", reason="needs openai: pip install 'mlnorm-kit[llm]'")
 
 from mlnorm.backend import PredictOptions                      # noqa: E402
 from mlnorm.backends.llm import LlmBackend                      # noqa: E402

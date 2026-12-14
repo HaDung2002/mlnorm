@@ -15,8 +15,8 @@ import pytest
 
 from mlnorm.postprocessor import CleanupRules
 
-torch = pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[ufal]'")
-pytest.importorskip("transformers", reason="needs transformers: pip install 'mlnorm[ufal]'")
+torch = pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[ufal]'")
+pytest.importorskip("transformers", reason="needs transformers: pip install 'mlnorm-kit[ufal]'")
 
 from mlnorm.backends.ufal.inference import InferenceEngine  # noqa: E402
 from mlnorm.backends.ufal.input_construction import ModelInput  # noqa: E402

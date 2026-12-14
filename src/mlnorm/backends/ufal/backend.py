@@ -197,7 +197,7 @@ class UfalBackend(Backend):
         except ImportError as exc:
             raise ImportError(
                 "The UFAL backend requires torch and transformers. "
-                "Install them with: pip install mlnorm[ufal]"
+                "Install them with: pip install mlnorm-kit[ufal]"
             ) from exc
         if lang is not None and lang != "auto":
             try:
@@ -286,7 +286,7 @@ class UfalBackend(Backend):
             except ImportError as exc:
                 raise ImportError(
                     "The UFAL backend requires torch and transformers. "
-                    "Install them with: pip install mlnorm[ufal]"
+                    "Install them with: pip install mlnorm-kit[ufal]"
                 ) from exc
 
             self._registry = ModelRegistry(

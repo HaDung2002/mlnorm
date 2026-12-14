@@ -104,8 +104,8 @@ def test_plan_unblocks_id_vi_and_still_isolates_oversized_target(tmp_path):
 
 @pytest.mark.parametrize("lang", ["id", "vi"])
 def test_actual_tokenizer_and_remap_match_training_fixture(lang, monkeypatch):
-    torch = pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm[ufal]'")
-    pytest.importorskip("transformers", reason="needs transformers: pip install 'mlnorm[ufal]'")
+    torch = pytest.importorskip("torch", reason="needs torch: pip install 'mlnorm-kit[ufal]'")
+    pytest.importorskip("transformers", reason="needs transformers: pip install 'mlnorm-kit[ufal]'")
     from mlnorm.backends.ufal.inference import ModelBundle, ModelRegistry
     from mlnorm.backends.ufal.input_construction import build_sentinel_input
     from mlnorm.models import Token, TokenKind

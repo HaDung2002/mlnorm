@@ -207,7 +207,7 @@ def _download_ufal(args: argparse.Namespace) -> None:
     except ImportError:
         print(
             "Error: transformers is required to download UFAL models. "
-            "Install with: pip install mlnorm[ufal]",
+            "Install with: pip install mlnorm-kit[ufal]",
             file=sys.stderr,
         )
         sys.exit(1)

@@ -580,7 +580,7 @@ class TestRawIdentityValidation:
 class TestSacreBLEULabeling:
     def test_summary_uses_chrf2_label_when_sacrebleu(self):
         if not has_sacrebleu():
-            pytest.skip("needs sacrebleu: pip install 'mlnorm[eval]' (also in [dev])")
+            pytest.skip("needs sacrebleu: pip install 'mlnorm-kit[eval]' (also in [dev])")
         m = compute_string_metrics(["hello"], ["hello"])
         s = m.summary()
         assert "AvgChrF2" in s

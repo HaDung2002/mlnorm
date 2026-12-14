@@ -1218,8 +1218,5 @@ def _backend_config_snapshot(path: Optional[str]) -> Optional[dict]:
 
 
 def _version() -> Optional[str]:
-    try:
-        from importlib.metadata import version
-        return version("mlnorm")
-    except Exception:                                        # noqa: BLE001
-        return None
+    from mlnorm.resource_registry import installed_version
+    return installed_version()

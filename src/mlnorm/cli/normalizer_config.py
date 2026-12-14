@@ -333,12 +333,12 @@ def validate_config(config: NormalizerConfig) -> None:
 # Factory
 # ---------------------------------------------------------------------------
 
-_YAML_INSTALL = "pip install mlnorm[yaml]"
+_YAML_INSTALL = "pip install mlnorm-kit[yaml]"
 # The llm extra declares PyYAML itself (the CLI configures LLM only through
 # --backend-config), so an LLM user is pointed at the extra they need anyway
 # rather than at a second one. (llm-huggingface also carries PyYAML, but its
 # provider is not supported in 0.1, so it is not suggested.)
-_YAML_INSTALL_LLM = "pip install mlnorm[llm]"
+_YAML_INSTALL_LLM = "pip install mlnorm-kit[llm]"
 
 
 def load_yaml_file(path: str, flag: str, *, install: str = _YAML_INSTALL):
