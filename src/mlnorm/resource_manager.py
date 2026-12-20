@@ -258,7 +258,11 @@ def _locate_resource(name: str) -> Optional[Path]:
             repo_type=REPO_TYPE,
             revision=RESOURCE_REPO_REVISION,
         )
-        if cache_info and cache_info is not hf.constants._CACHED_NO_EXIST:
+        # A path is a str; the "does not exist" sentinel and None are not.
+        # (huggingface_hub.constants has no _CACHED_NO_EXIST in the releases
+        # checked, 0.36 to 2.8: comparing with it raised AttributeError, which
+        # the except below swallowed.)
+        if isinstance(cache_info, str):
             return Path(cache_info).parent
     except Exception:
         pass

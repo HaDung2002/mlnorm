@@ -203,24 +203,37 @@ def _run_verify(args: argparse.Namespace) -> None:
 
 
 def _locate_model_in_cache(repo_id: str, expected_revision: str):
-    """Try to find a model in the HuggingFace cache."""
+    """
+    The cached snapshot of *repo_id* at *expected_revision*, or ``None``.
+
+    ``config.json`` stands for the checkpoint. ``try_to_load_from_cache``
+    returns the cached file's path as a ``str``, a sentinel object when the
+    cache records that the file does not exist at that revision, or ``None``
+    when nothing is cached. Only a path is a location. The sentinel is told
+    apart by type rather than by comparing it with huggingface_hub's private
+    ``_CACHED_NO_EXIST``. Release 0.1.0 imported that name from
+    ``huggingface_hub.constants``, where releases 0.36 to 2.8 do not define
+    it; the old blanket ``except`` swallowed the ImportError, so every cached
+    checkpoint was reported as missing.
+
+    A failed lookup is reported as not found (``missing``), never as present.
+    """
     from pathlib import Path
 
     try:
         from huggingface_hub import try_to_load_from_cache
-        from huggingface_hub.constants import _CACHED_NO_EXIST
-
-        # Try to find config.json as a proxy for the model being cached
+    except ImportError:
+        return None
+    try:
         cache_info = try_to_load_from_cache(
             repo_id,
             filename="config.json",
             revision=expected_revision,
         )
-        if cache_info and cache_info is not _CACHED_NO_EXIST:
-            return Path(cache_info).parent
-    except Exception:
-        pass
-
+    except Exception:                                         # noqa: BLE001
+        return None
+    if isinstance(cache_info, str):
+        return Path(cache_info).parent
     return None
 
 
