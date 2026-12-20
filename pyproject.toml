@@ -73,6 +73,7 @@ mlnorm = "mlnorm.cli:main"
 
 [project.urls]
 Repository = "https://github.com/HaDung2002/mlnorm"
+Documentation = "https://hadung2002.github.io/mlnorm/"
 
 [tool.setuptools.packages.find]
 where = ["src"]

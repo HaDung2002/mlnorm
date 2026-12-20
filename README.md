@@ -10,6 +10,8 @@ MLNorm normalizes raw text (a string, a batch, or a file with one text per line)
 
 This README describes MLNorm 0.1.1, a patch release of 0.1.0 ([Changes in 0.1.1](#changes-in-011)). The distribution is named `mlnorm-kit`; the Python package you import and the command you run are both `mlnorm` ([Installation](#installation)).
 
+[Documentation](https://hadung2002.github.io/mlnorm/)
+
 ## Contents
 
 - [What 0.1 supports](#what-01-supports)
@@ -24,6 +26,7 @@ This README describes MLNorm 0.1.1, a patch release of 0.1.0 ([Changes in 0.1.1]
 - [Notes for users of pre-release versions](#notes-for-users-of-pre-release-versions)
 - [Building dictionaries from a checkout (maintainers)](#building-dictionaries-from-a-checkout-maintainers)
 - [Running tests](#running-tests)
+- [Credits](#credits)
 - [License](#license) · [Third-party resources](#third-party-resources)
 
 ## What 0.1 supports
@@ -616,6 +619,14 @@ MLNORM_NETWORK_POLICY=offline HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 pytest tes
 **Skipped tests.**
 - A test that needs an optional extra is skipped, and the skip reason names the extra to install. Treat such skips as missing evidence, not as passes.
 - A few UFAL tests compare against the real pinned ByT5 tokenizers. Without them in the local Hugging Face cache, they are skipped with "tokenizer not available offline".
+
+## Credits
+
+MLNorm is developed by:
+
+- [Ha Dung Nguyen](https://github.com/HaDung2002) — [dungngh@uit.edu.vn](mailto:dungngh@uit.edu.vn)
+- [Anh Thi-Hoang Nguyen](https://github.com/AnhHoang0529) — [anhnth@uit.edu.vn](mailto:anhnth@uit.edu.vn)
+- Van Kiet Nguyen — [kietnv@uit.edu.vn](mailto:kietnv@uit.edu.vn)
 
 ## License
 
