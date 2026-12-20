@@ -1,0 +1,13 @@
+=== Oracle-Mode Token Metrics (pred) ===
+           LAI: 0.4000
+      Accuracy: 0.8000
+           ERR: 0.6667
+     Precision: 1.0000
+        Recall: 0.6667
+            F1: 0.8000
+{"mode": "oracle", "results": [{"label": "pred", "metrics": {"LAI": 0.4, "Accuracy": 0.8, "ERR": 0.6666666666666667, "Precision": 1.0, "Recall": 0.6666666666666666, "F1": 0.8}}]}
+=== Backend Comparison (Oracle ERR) ===
+  Backend       LAI  Accuracy     ERR  Precision  Recall      F1
+  ---------  ------  --------  ------  ---------  ------  ------
+  baseline   0.4000    0.8000  0.6667     1.0000  0.6667  0.8000
+  candidate  0.4000    0.8000  0.6667     1.0000  0.6667  0.8000

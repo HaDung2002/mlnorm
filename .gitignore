@@ -31,6 +31,9 @@ build/
 .coverage
 htmlcov/
 
+# Documentation build output (python -m sphinx ... docs docs/_build/html)
+/docs/_build/
+
 # Runtime outputs and caches
 outputs/
 samples/

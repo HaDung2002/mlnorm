@@ -1,0 +1,5 @@
+[['you', 'are', 'late'], ['want to', 'go', '?']]
+10 {'raw_idx': 0, 'raw': 'u', 'norm': 'you', 'changed': True, 'score': 1.0, 'backend': 'mfr', 'candidate_source': 'lookup', 'abstained': False}
+2 records
+{"sentence_idx": 0, "tokens": ["you", "are", "late"], "source": "forum"}
+{"sentence_idx": 1, "tokens": ["want to", "go", "?"]}

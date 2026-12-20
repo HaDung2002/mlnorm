@@ -1,0 +1,146 @@
+name: Docs
+
+# Builds and checks the documentation in docs/, and deploys it to GitHub Pages.
+#
+# - Pull requests and pushes that touch the docs: build with warnings as
+#   errors, run the documented examples offline, and check external links (the
+#   link check reports, but does not fail the run, since outside sites can be
+#   briefly unreachable).
+# - Deployment: only from the default branch, either when someone starts this
+#   workflow with "deploy" ticked, or on a push once the repository variable
+#   DOCS_PAGES_ENABLED is set to "true". Pages must be enabled first, with
+#   "GitHub Actions" as the source (Settings > Pages).
+#
+# The docs describe mlnorm-kit 0.1.1: docs/requirements.txt installs that
+# release from PyPI, and the build stops if another version is installed or if
+# "import mlnorm" does not load that installed release (see
+# docs/_scripts/release_check.py).
+# Nothing here publishes a package, uses a secret, calls a model or an external
+# API, or downloads weights. The CI and Publish workflows are separate.
+
+on:
+  pull_request:
+    paths:
+      - "docs/**"
+      - ".github/workflows/docs.yml"
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: "Deploy the built site to GitHub Pages (default branch only)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  MLNORM_NETWORK_POLICY: offline
+  HF_HUB_OFFLINE: "1"
+  TRANSFORMERS_OFFLINE: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  build:
+    name: Build and check the docs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install the docs dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r docs/requirements.txt
+          python -m pip list
+
+      # Every example shown in the docs is run, offline, and its output
+      # compared with the output the docs show.
+      - name: Run the documented examples
+        run: python docs/_scripts/check_examples.py
+
+      - name: Build the HTML (warnings are errors)
+        run: python -m sphinx -W --keep-going -n -b html -d "$RUNNER_TEMP/doctrees" docs docs/_build/html
+
+      - name: Upload the site for review
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-html
+          path: docs/_build/html
+          retention-days: 14
+          overwrite: true
+
+      - name: Upload the site for GitHub Pages
+        if: >-
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+          && ((github.event_name == 'workflow_dispatch' && inputs.deploy)
+              || (github.event_name == 'push' && vars.DOCS_PAGES_ENABLED == 'true'))
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: docs/_build/html
+
+  linkcheck:
+    name: Check external links
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install the docs dependencies
+        run: python -m pip install -r docs/requirements.txt
+
+      - name: Check links
+        run: python -m sphinx -b linkcheck -d "$RUNNER_TEMP/doctrees" docs "$RUNNER_TEMP/linkcheck"
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      && ((github.event_name == 'workflow_dispatch' && inputs.deploy)
+          || (github.event_name == 'push' && vars.DOCS_PAGES_ENABLED == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

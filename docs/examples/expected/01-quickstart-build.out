@@ -1,0 +1,9 @@
+  en: 5 entries (3 normalizations, 2 identity), 0 vocab words
+       0 entries map to the empty string (0.0% — merge-tail/deletion labels)
+       splits used: train — evaluation-independent: yes
+  Saved to: dicts/en.normdict.json
+[PASS] dicts/en.normdict.json
+       lang=en entries=5 empty_target=0 (0.0%) empty_alternatives=0
+       splits used: train — evaluation-independent: yes
+
+1/1 artifact(s) passed.
