@@ -8,7 +8,7 @@ MLNorm turns noisy user-generated text into its normalized form — for example 
 
 MLNorm normalizes raw text (a string, a batch, or a file with one text per line) as well as pre-tokenized data, where every input token gets exactly one output and record identity and order are kept. It can also score predictions against gold annotations.
 
-This README describes MLNorm 0.1.0. The distribution is named `mlnorm-kit`; the Python package you import and the command you run are both `mlnorm` ([Installation](#installation)).
+This README describes MLNorm 0.1.1, a patch release of 0.1.0 ([Changes in 0.1.1](#changes-in-011)). The distribution is named `mlnorm-kit`; the Python package you import and the command you run are both `mlnorm` ([Installation](#installation)).
 
 ## Contents
 
@@ -20,6 +20,7 @@ This README describes MLNorm 0.1.0. The distribution is named `mlnorm-kit`; the 
 - [Evaluation](#evaluation)
 - [Network access and resources](#network-access-and-resources)
 - [Known limitations](#known-limitations)
+- [Changes in 0.1.1](#changes-in-011)
 - [Notes for users of pre-release versions](#notes-for-users-of-pre-release-versions)
 - [Building dictionaries from a checkout (maintainers)](#building-dictionaries-from-a-checkout-maintainers)
 - [Running tests](#running-tests)
@@ -115,7 +116,7 @@ python -m pip install '.[yaml]'     # or other extras, as above
 Or from a wheel file:
 
 ```bash
-python -m pip install './mlnorm_kit-0.1.0-py3-none-any.whl[yaml]'
+python -m pip install './mlnorm_kit-0.1.1-py3-none-any.whl[yaml]'
 ```
 
 The core package depends only on `huggingface_hub`. Extras:
@@ -144,7 +145,7 @@ python -m pip install 'mlnorm-kit[ufal,yaml]'
 
 ### Versions tested
 
-The ranges in `pyproject.toml` are lower bounds, not a list of tested versions. As of December 14, 2026, `mlnorm-kit` 0.1.0 built from commit `8c3f08f` has been checked in the following Linux environments:
+The ranges in `pyproject.toml` are lower bounds, not a list of tested versions. The checks in this section were made on 0.1.0; 0.1.1 changes only how a file in the Hugging Face cache is recognized by `mlnorm resources verify` and by the lookup of installed data resources ([Changes in 0.1.1](#changes-in-011)). As of December 14, 2026, `mlnorm-kit` 0.1.0 built from commit `8c3f08f` has been checked in the following Linux environments:
 
 | Package | Local CI: offline tests and wheel/sdist quickstarts | Installed-package smoke: wheel from TestPyPI |
 |---------|--------------------------------------------------|---------------------------------------------|
@@ -222,7 +223,7 @@ results = nz.normalize_batch(["u r late", "wanna go?"])   # one backend call for
 print([r.text for r in results])                         # ['you are late', 'want to go?']
 ```
 
-`mlnorm normalize --input FILE` reads one text per line and writes one normalized line per input line; blank lines are kept. Without `--output` it writes to standard output. `--format jsonl` writes one JSON object per line, with `text`, `lang`, `text_source` and, when backends report it, a `provenance` count. Adding `--alignment` includes per-token details (`raw`, `output`, `op`, `score`, `backend`, `candidate_source`, `abstained`) and character spans.
+`mlnorm normalize --input FILE` reads one text per line and writes one normalized line per input line; blank lines are kept. Without `--output` it writes to standard output. `--format jsonl` writes one JSON object for each non-blank input line, with `text`, `lang`, `text_source` and, when backends report it, a `provenance` count; a blank input line stays a blank output line, so line numbers still match the input. Adding `--alignment` includes per-token details (`raw`, `output`, `op`, `score`, `backend`, `candidate_source`, `abstained`) and character spans.
 
 ### Pre-tokenized: token slots
 
@@ -279,6 +280,8 @@ Formats (`--file-format`):
 - `csv` — the column named by `--text-field` (default `text`; raw-text path);
 - `conllu` — the `# text =` lines (raw-text path), or with `--token-level` the FORM column as token slots, rebuilding `# text` afterwards;
 - `vlsp-txt` — experimental.
+
+Text output is plain UTF-8 without a byte order mark, whether or not the input had one. CSV and CoNLL-U output are written in UTF-8 with a byte order mark.
 
 ## Backends
 
@@ -522,6 +525,8 @@ A copy already installed (under `MLNORM_RESOURCES_DIR` if set, otherwise in the 
   ```
 
   This checks that the pinned revisions of those checkpoints, and of the base tokenizer, are in the Hugging Face cache. Each entry is reported as `verified`, `unverified` (present, but there is no hash to compare it with), `missing`, `partial` or `hash_mismatch`. The exit status is 0 only when every entry is `verified`. MLNorm 0.1 records no hashes for UFAL checkpoints, so a checkpoint that is present is reported as `unverified` and the command exits with status 1.
+
+  A checkpoint counts as present when its `config.json` at the pinned revision is in the cache. `unverified` therefore does not mean that the weights were checked: their files are neither hashed nor checked for completeness. In 0.1.0 this command reported a cached checkpoint as `missing`; 0.1.1 fixes that ([Changes in 0.1.1](#changes-in-011)).
 - `mlnorm resources lock` writes `mlnorm-lock.json` with the pinned revisions. Lockfile pins must be full commit SHAs.
 
 ## Known limitations
@@ -530,6 +535,13 @@ A copy already installed (under `MLNORM_RESOURCES_DIR` if set, otherwise in the 
 - **Raw text in Japanese, Korean and Thai is experimental.** It goes through a segmenter: fugashi/UniDic, falling back to SudachiPy, for `ja`; whitespace (eojeol) for `ko`; PyThaiNLP `newmm` for `th`. Its agreement with the tokenization of the training data has not been verified. Prefer token slots when your data is already tokenized that way.
 - **What a resume does not check yet.** A `mlnorm normalize-tokens` checkpoint records the `--backend-config` file as written. An MFR dictionary is recorded by its path, not its content, and a cascade's stages without their defaults or their dictionaries' content. An LLM run started from the Python API does not record the Normalizer options (`bias`, `casing`, `abstain_below`, ...). Keep these unchanged between a failed attempt and its resume, or start a new run. The run manifest records the SHA-256 of each MFR dictionary as it was loaded.
 - **Abstention.** `--abstain-below` and `--abstain-margin` (Python: `abstain_below`, `abstain_margin`) keep a token unchanged when the backend's score is low. Scores are on each backend's own scale, so a threshold does not carry over from one backend to another.
+
+## Changes in 0.1.1
+
+0.1.1 is a patch release of 0.1.0. The supported scope, the experimental features and the limitations described above are unchanged.
+
+- **Fixed: `mlnorm resources verify --backend ufal` recognizes a cached checkpoint.** In 0.1.0 it reported a checkpoint cached at its pinned revision as `missing`. 0.1.1 reports it as `unverified` and still exits with status 1, because MLNorm records no hashes for UFAL checkpoints; the weight files are not checked ([The `resources` command](#network-access-and-resources)). The lookup of installed data resources received the same correction; data resources are directories, so which installed copies it finds is unchanged. Normalization was not affected.
+- **Clarified in this README:** `mlnorm normalize --format jsonl` turns a blank input line into a blank output line ([Raw text](#raw-text)); `normalize-dataset` writes CSV and CoNLL-U output with a byte order mark and text output without one ([Dataset directories](#dataset-directories)). This behavior is the same as in 0.1.0.
 
 ## Notes for users of pre-release versions
 
