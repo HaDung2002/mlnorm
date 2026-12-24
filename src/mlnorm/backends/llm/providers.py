@@ -447,7 +447,12 @@ class OpenAIProvider(LlmProvider):
         lp = None
         if logprobs and self.supports_logprobs and choice.logprobs and choice.logprobs.content:
             tokens = choice.logprobs.content
-            lp = sum(t.logprob for t in tokens) / len(tokens)
+            values = [t.logprob for t in tokens]
+            # A server can leave the value of a token out (null). The reply then
+            # has no mean: one of the other tokens, or with 0 for the missing
+            # one, would be a number the model did not give.
+            if all(isinstance(value, (int, float)) for value in values):
+                lp = sum(values) / len(values)
 
         return LlmResponse(
             text=text,

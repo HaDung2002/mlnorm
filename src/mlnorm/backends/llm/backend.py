@@ -1983,8 +1983,8 @@ class LlmBackend(Backend):
                     # for the score this response did not carry.
                     raise TokenAbstentionError(
                         f"llm: abstain_below is set, but the response for "
-                        f"{request.where()} carried no logprobs; its "
-                        f"predictions cannot be scored.")
+                        f"{request.where()} carried no logprobs, or not for "
+                        f"every token; its predictions cannot be scored.")
             except (IncompleteGenerationError, TokenSlotProtocolError,
                     TokenAbstentionError) as exc:
                 outcome = ("rejected_incomplete"

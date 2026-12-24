@@ -60,8 +60,10 @@ class Server:
         choice = {"index": 0, "finish_reason": "stop",
                   "message": {"role": "assistant", "content": json.dumps({"items": items})}}
         if self.with_logprobs and body.get("logprobs"):
+            values = self.logprob if isinstance(self.logprob, list) else [self.logprob]
             choice["logprobs"] = {"content": [
-                {"token": "x", "logprob": self.logprob, "bytes": None, "top_logprobs": []}]}
+                {"token": "x", "bytes": None, "top_logprobs": [],
+                 **({} if value == "missing" else {"logprob": value})} for value in values]}
         return httpx.Response(200, json={
             "id": "c", "object": "chat.completion", "created": 0, "model": body["model"],
             "choices": [choice], "usage": {"prompt_tokens": 1, "completion_tokens": 1,
@@ -148,6 +150,53 @@ def test_response_without_logprobs_is_not_scored_as_0_5(server):
     assert len(server.bodies) == 1
     # Without abstention the same response is simply used.
     assert nz_for().normalize_tokens([["u"]])[0] == [["you"]]
+
+
+# ---------------------------------------------------------------------------
+# A token without a log-probability: the reply has no mean
+# ---------------------------------------------------------------------------
+
+NO_MEAN = [[-0.01, None, -0.01], [None], [-0.01, "missing"], [-0.01, "low"]]
+
+
+@pytest.mark.parametrize("values", NO_MEAN)
+def test_a_token_without_a_logprob_leaves_the_reply_without_a_score(server, values):
+    """In 0.1.1 this was a TypeError. Neither 0 nor the mean of the rest replaces it."""
+    server.logprob = values
+    out, alignment = nz_for().normalize_tokens([["u", "late"]])
+    assert out == [["you", "late"]]
+    assert [t["score"] for t in alignment[0]["tokens"]] == [0.5, 1.0]
+
+
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("where", ["yaml", "cli"])
+@pytest.mark.parametrize("values", NO_MEAN)
+def test_a_token_without_a_logprob_is_not_scored_as_0_5(server, tmp_path, values, where, strict):
+    import sqlite3
+    server.logprob = values
+    options = dict(cache="sqlite", cache_path=str(tmp_path / "c.sqlite"))
+    nz = nz_for(0.4, **options) if where == "cli" else nz_for(abstain_below=0.4, **options)
+    with pytest.raises(TokenAbstentionError, match="not for every token"):
+        nz.normalize_tokens([["u"]], strict=strict)
+    assert len(server.bodies) == 1               # neither retried nor split
+    with sqlite3.connect(options["cache_path"]) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM completion_cache_v2").fetchone() == (0,)
+
+
+def test_a_reply_without_a_mean_is_replayed_until_a_score_is_needed(server, tmp_path):
+    options = dict(cache="sqlite", cache_path=str(tmp_path / "c.sqlite"))
+    server.logprob = [-0.01, None]
+    first = nz_for(**options).normalize_tokens([["u", "late"]])
+    assert nz_for(**options).normalize_tokens([["u", "late"]]) == first
+    assert len(server.bodies) == 1
+    # With a threshold the entry cannot serve: one new request, and the same rule.
+    with pytest.raises(TokenAbstentionError, match="not for every token"):
+        nz_for(0.4, **options).normalize_tokens([["u", "late"]])
+    assert len(server.bodies) == 2
+    server.logprob = [-0.01, -0.01]
+    for _ in range(2):
+        assert nz_for(0.4, **options).normalize_tokens([["u", "late"]])[0] == [["you", "late"]]
+    assert len(server.bodies) == 3
 
 
 def test_string_mode_is_untouched():
