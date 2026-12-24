@@ -28,7 +28,9 @@ Events (field ``kind``); ``sid`` is the input record's ``sentence_idx`` and
                  gate and the parser; or the absence of a response
 ``parse``        backend — validation outcome; per target the raw JSON ``out``
                  item(s) and the parsed value
-``prediction``   backend — the candidate for every slot of a sentence
+``prediction``   backend — the candidate for every slot of a sentence; with
+                 ``scoring: slot_logprobs`` also its score before abstention
+                 and, in ``answer_score``, the log-probabilities it was made of
 ``final``        Normalizer — each slot's value after each shared stage
 ``written``      runner — the tokens written to the temporary output file
 ``publication``  runner — output published, or failed before publication
@@ -420,6 +422,8 @@ def slot_report(directory: str, sid: int, slot: int, job_id: Optional[str] = Non
             report["response"] = {k: response.get(k) for k in (
                 "source", "text", "completion", "finish_reason", "completion_detail",
                 "provider_metadata", "cached_metadata", "attempts", "error")}
+            if "token_logprobs" in response:             # scoring: slot_logprobs
+                report["response"]["token_logprobs"] = response["token_logprobs"]
             report["response"]["line"] = response["_line"]
         parse = _last(job_events, "parse", request_id=rid)
         if parse is not None:
@@ -522,6 +526,17 @@ def _value_path(report: dict) -> list[dict]:
     return path
 
 
+def _answer_score_text(answer: Optional[dict]) -> str:
+    """How the score of the model's answer was made, or why it has none."""
+    if answer is None:
+        return ""
+    if answer["score"] is None:
+        return f"  (answer: no score, {answer['reason']})"
+    return (f"  (answer: exp({answer['logprob_sum']} / {answer['content_tokens']}) = "
+            f"{answer['score']}; {answer['covering_tokens']} token(s) from token "
+            f"{answer['first_token']})")
+
+
 def format_slot_report(report: dict, show_raw: bool = False) -> str:
     """Human-readable view of :func:`slot_report`."""
     q = repr
@@ -599,6 +614,9 @@ def format_slot_report(report: dict, show_raw: bool = False) -> str:
         out.append(f"backend candidate:    {q(pred.get('candidate'))} source={pred.get('source')} "
                    f"answer_state={pred.get('answer_state')}"
                    + (f" token_guard={pred['token_guard']}" if pred.get("token_guard") else ""))
+        if "score_kind" in pred:
+            out.append(f"score:                {pred['score']} [{pred['score_kind']}], before "
+                       f"abstention" + _answer_score_text(pred.get("answer_score")))
     else:
         out.append("backend candidate:    NOT RECORDED (the run stopped before predictions)")
     final = report.get("final")

@@ -28,10 +28,11 @@ from typing import Optional, Sequence
 from mlnorm.backend import (
     DELETION_SOURCE, Backend, BackendContractError, Candidate, Context,
     PredictOptions, SlotSource, TextPrediction, TokenPrediction,
-    apply_abstention, make_backend, validate_predictions, validate_text_predictions,
+    apply_abstention, exports_score_kind, make_backend, validate_predictions,
+    validate_text_predictions,
 )
 from mlnorm.models import (
-    SLOT_STATUS_OK, Alignment, NormalizationResult, NormalizedToken, Token,
+    SCORE_CONVENTION, SLOT_STATUS_OK, Alignment, NormalizationResult, NormalizedToken, Token,
 )
 from mlnorm.profiles import LangProfile, get_profile
 from mlnorm.protection import is_identifier
@@ -139,6 +140,7 @@ def _build_alignment_records(
     sentences: list[list[Token]],
     predictions: list[list["TokenPrediction"]],  # noqa: F821
     sentence_offset: int = 0,
+    with_score_kind: bool = False,
 ) -> list[dict]:
     """
     Build per-sentence alignment dicts from raw tokens and predictions.
@@ -155,6 +157,9 @@ def _build_alignment_records(
              "candidate_source": "model", "abstained": false},
             ...
         ]}
+
+    *with_score_kind* adds ``score_kind`` after ``score`` in every entry
+    (``Backend.exports_score_kind``).
     """
     records: list[dict] = []
     for si, (sent_tokens, sent_preds) in enumerate(zip(sentences, predictions)):
@@ -176,6 +181,7 @@ def _build_alignment_records(
                 "norm": norm,
                 "changed": raw != norm,
                 "score": round(pred.score, 4),
+                **({"score_kind": pred.score_kind} if with_score_kind else {}),
                 "backend": pred.backend,
                 "candidate_source": source,
                 "abstained": pred.abstained,
@@ -386,7 +392,7 @@ class Normalizer:
         backend: Backend name ("ufal", "mfr", "llm", "cascade"). Required,
             keyword-only: there is no default backend.
         backend_config: Additional backend-specific configuration dict.
-        abstain_below: Confidence threshold for abstention — if the top
+        abstain_below: Score threshold for abstention — if the top
             candidate's score is below this value, keep the original token.
             ``None`` (default) disables the threshold.
         abstain_margin: Minimum margin between the top candidate's score
@@ -856,7 +862,9 @@ class Normalizer:
         """Stage 5 for token-level backends: reconstruct text from tokens."""
         if collect_alignment is not None:
             collect_alignment.extend(
-                _build_alignment_records(sentences, predictions, sentence_offset)
+                _build_alignment_records(
+                    sentences, predictions, sentence_offset,
+                    with_score_kind=exports_score_kind(self._ensure_backend()))
             )
 
         all_tokens: list[Token] = []
@@ -865,6 +873,7 @@ class Normalizer:
 
         flat_outputs: list[str] = []
         flat_scores: list[float] = []
+        flat_kinds: list[Optional[str]] = []
         flat_backends: list[str] = []
         flat_sources: list[str] = []
         flat_abstained: list[bool] = []
@@ -873,6 +882,7 @@ class Normalizer:
             for pred in sent_preds:
                 flat_outputs.append(pred.output)
                 flat_scores.append(pred.score)
+                flat_kinds.append(pred.score_kind)
                 flat_backends.append(pred.backend)
                 flat_abstained.append(pred.abstained)
                 flat_alternatives.append(pred.alternatives)
@@ -895,6 +905,7 @@ class Normalizer:
             candidate_sources=flat_sources,
             abstained=flat_abstained,
             alternatives=flat_alternatives if self.return_candidates else None,
+            score_kinds=flat_kinds,
         )
         result.text_source = "reconstruction"
         result.alignment_fidelity = "native"
@@ -941,7 +952,9 @@ class Normalizer:
 
         if collect_alignment is not None and has_tokens:
             collect_alignment.extend(
-                _build_alignment_records(sentences, derived, sentence_offset)
+                _build_alignment_records(
+                    sentences, derived, sentence_offset,
+                    with_score_kind=exports_score_kind(backend))
             )
 
         tokens: list[NormalizedToken] = []
@@ -965,6 +978,7 @@ class Normalizer:
                         [p.alternatives for p in sent_preds]
                         if self.return_candidates else None
                     ),
+                    score_kinds=[p.score_kind for p in sent_preds],
                 )
                 tokens.extend(sent_tokens_out)
                 if return_alignment:
@@ -1609,7 +1623,7 @@ class Normalizer:
                 if si in skipped:
                     predictions.append([
                         TokenPrediction(
-                            i, [Candidate(tok.text, 1.0, "copy")],
+                            i, [Candidate(tok.text, 1.0, "copy", SCORE_CONVENTION)],
                             backend.name, copy_score=1.0,
                         )
                         for i, tok in enumerate(sent)
@@ -1643,6 +1657,7 @@ class Normalizer:
             # refers to the original slot.
             raw_alignment = _build_alignment_records(
                 all_token_sentences, predictions,
+                with_score_kind=exports_score_kind(backend),
             )
             merged: dict[int, list[dict]] = {}
             for sub_idx, (orig_si, start, _end) in enumerate(sub_map):

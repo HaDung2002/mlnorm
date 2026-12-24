@@ -61,6 +61,25 @@ class Token:
 # Backend contract types (re-exported from mlnorm.backend)
 # ---------------------------------------------------------------------------
 
+#: ``Candidate.score_kind``: what the number in ``score`` stands for.
+#: ``slot``: made from the log-probabilities of this slot's own answer.
+SCORE_SLOT = "slot"
+#: Made from the mean log-probability of a whole reply, so every slot that the
+#: reply changed has the same one.
+SCORE_RESPONSE = "response"
+#: Fixed by a rule and not made from log-probabilities: a slot the model was not
+#: asked about, a fallback, the copy that abstention puts in place of an answer
+#: or, unless the slots have scores of their own, an answer equal to the input.
+SCORE_CONVENTION = "convention"
+#: There is no score. The number only keeps the field a number and must not be
+#: compared with a threshold (``mlnorm.backend.meets_score_threshold``). A score
+#: can be 0.0 too, so only this label tells the two apart.
+SCORE_UNAVAILABLE = "unavailable"
+#: The fixed 0.5 of an answer without log-probabilities. It is compared with a
+#: threshold like a score, as it always was.
+SCORE_PLACEHOLDER = "placeholder"
+
+
 @dataclass(frozen=True)
 class Candidate:
     """
@@ -69,13 +88,17 @@ class Candidate:
     Attributes:
         text: Normalized output — "", a copy, a 1→1 substitution, or a
               space-joined 1→N split.
-        score: Confidence; semantics are backend-specific (see §3.3).
+        score: The backend's score, on its own scale (see §3.3). Not the
+            probability that ``text`` is correct.
         source: Provenance tag — "model", "lookup", "copy", "passthrough",
                 "llm", :data:`DELETION_SOURCE`, etc.
+        score_kind: What ``score`` stands for: one of the ``SCORE_*`` values.
+            ``None``: the backend does not say (MFR, UFAL).
     """
     text: str
     score: float
     source: str
+    score_kind: Optional[str] = None
 
 
 #: ``Candidate.source`` of an *explicit* deletion: the backend's protocol could
@@ -158,8 +181,17 @@ class TokenPrediction:
 
     @property
     def score(self) -> float:
-        """The chosen normalization's score (top candidate's score)."""
+        """The chosen normalization's score (top candidate's score).
+
+        Compare it with a threshold through
+        ``mlnorm.backend.meets_score_threshold``, which knows its kind.
+        """
         return self.candidates[0].score
+
+    @property
+    def score_kind(self) -> Optional[str]:
+        """What ``score`` stands for (top candidate's ``score_kind``)."""
+        return self.candidates[0].score_kind
 
     @property
     def alternatives(self) -> list[Candidate]:
@@ -180,7 +212,7 @@ class TextPrediction:
 
     Attributes:
         text: The normalized sentence, exactly as the backend produced it.
-        score: Optional sentence-level confidence (``None`` if unavailable).
+        score: Optional sentence-level score (``None`` if unavailable).
         derived_tokens: Best-effort token-level view of ``text``, produced by
             an aligner. Useful for token metrics, provenance, and alignment
             records; **not** sufficient to reconstruct ``text``.
@@ -212,7 +244,7 @@ class NormalizedToken:
         raw: Source surface text (joined if merged).
         output: ÚFAL output string for the head token.
         op: The edit operation classification.
-        score: Model confidence score.
+        score: The score of ``output``, on the scale of its backend.
         backend: Which backend produced this prediction (e.g. "ufal", "cascade:mfr").
         candidate_source: Who produced the final output. This is an open
             namespace — backends may define their own values. Known values:
@@ -235,6 +267,10 @@ class NormalizedToken:
         alternatives: Runner-up candidates for this token. Populated only
             when the caller asks for them (``Normalizer(return_candidates=
             True)``); empty otherwise.
+        score_kind: What ``score`` stands for (``Candidate.score_kind``): with
+            the LLM backend one of the ``SCORE_*`` values, of which
+            ``"unavailable"`` means that there is no score. ``None``: the
+            backend does not say.
     """
     source: list[Token]
     raw: str
@@ -246,6 +282,7 @@ class NormalizedToken:
     abstained: bool = False
     decision_trace: list[StageDecision] = field(default_factory=list)
     alternatives: list[Candidate] = field(default_factory=list)
+    score_kind: Optional[str] = None
 
 
 @dataclass(frozen=True)

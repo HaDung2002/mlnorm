@@ -45,17 +45,25 @@ UFAL     (-∞, 0]      Log-probability from beam search. Typical values
                        are -0.5 to -5.0. Higher (closer to 0) = more
                        confident. A threshold of -1.0 is a reasonable
                        starting point; -0.5 is strict.
-LLM      [0, 1]       Sigmoid-transformed logprob when available,
-                       otherwise 0.5 (no logprobs). The LLM backend
-                       already normalizes provider scores internally;
-                       the cascade sees values in [0, 1].
+LLM      [0, 1]       ``scoring: logprobs`` (default): sigmoid of the
+                       mean log-probability of the whole reply plus 1,
+                       so at most about 0.731 and the same for every
+                       slot that reply changed; 0.5 when the reply has
+                       no log-probabilities, 1.0 for a slot it left
+                       unchanged. ``scoring: slot_logprobs``: a score
+                       per slot, from the tokens of its own answer.
+                       Neither is a probability of correctness.
 =======  ===========  ===============================================
 
 Recommended ``min_confidence`` ranges:
 
 - **MFR**: 0.90–0.99 (frequency ratio, already in [0, 1])
 - **UFAL**: -2.0 to -0.5 (log-prob; use a negative threshold)
-- **LLM**: 0.6–0.9 (sigmoid-transformed; 0.5 = no logprobs available)
+- **LLM**: none. With ``scoring: logprobs`` a threshold above 0.731 passes on
+  every change, and the 0.5 of a reply without log-probabilities is compared
+  like a score. A threshold chosen for it does not carry over to
+  ``slot_logprobs``, where a slot without a score meets no threshold and an
+  unchanged slot is compared like any other.
 
 Note: a cascade requires token-granularity stages. The LLM backend is
 token-level by default; a stage configured with ``mode="string"``
@@ -65,6 +73,7 @@ token-level by default; a stage configured with ``mode="string"``
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import replace
 from typing import Optional
 
@@ -76,11 +85,13 @@ from mlnorm.backend import (
     PredictOptions,
     TokenPrediction,
     apply_abstention,
+    exports_score_kind,
     make_backend,
+    meets_score_threshold,
     register_backend,
     validate_predictions,
 )
-from mlnorm.models import Token
+from mlnorm.models import SCORE_CONVENTION, Token
 
 logger = logging.getLogger(__name__)
 
@@ -344,6 +355,10 @@ class CascadeBackend(Backend):
         self._ensure_stages()
         return self.capabilities.alignment_fidelity
 
+    def exports_score_kind(self) -> bool:
+        """Whether any stage does: its files say it for every token."""
+        return any(exports_score_kind(backend) for backend, _ in self._ensure_stages())
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -381,9 +396,20 @@ class CascadeBackend(Backend):
         the stage's resolution and kept as given: the Normalizer applies it to
         every token as before, and a stage that cannot score a copy (LLM)
         must not make the whole cascade refuse it.
+
+        A ``min_confidence`` of NaN is refused here for a stage that scores
+        each slot, as such a stage refuses it for ``abstain_below``: the stage
+        would be asked, and none of its answers used.
         """
         out = []
-        for backend, _ in self._ensure_stages():
+        for idx, (backend, min_conf) in enumerate(self._ensure_stages()):
+            if (isinstance(min_conf, float) and math.isnan(min_conf)
+                    and exports_score_kind(backend)):
+                raise ValueError(
+                    f"Cascade stage {idx} ({backend.name!r}) has min_confidence="
+                    f"{min_conf}, which is not a number, so no score can meet "
+                    f"it. Give a number, or remove min_confidence."
+                )
             resolve = getattr(type(backend), "resolve_token_abstention", None)
             if not callable(resolve):
                 out.append(options)
@@ -512,7 +538,7 @@ class CascadeBackend(Backend):
                     accepted = (
                         is_last
                         or (not failed and (min_conf is None
-                                            or pred.score >= min_conf))
+                                            or meets_score_threshold(pred, min_conf)))
                     )
                     if accepted:
                         if own_abstention is not None:
@@ -543,7 +569,7 @@ class CascadeBackend(Backend):
                 if results[si][ti] is None:
                     results[si][ti] = TokenPrediction(
                         token_index=ti,
-                        candidates=[Candidate(tok.text, 0.0, "copy")],
+                        candidates=[Candidate(tok.text, 0.0, "copy", SCORE_CONVENTION)],
                         backend="cascade:fallback",
                         copy_score=0.0,
                         overlap_aware_reattachment=False,

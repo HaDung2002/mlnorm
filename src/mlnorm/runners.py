@@ -287,6 +287,11 @@ class FileReport:
     #: LLM token-mode responses by source (provider / cache / no_response),
     #: failed batches included. Empty for backends that report none.
     requests: dict = field(default_factory=dict)
+    #: LLM slots by the kind of their score, before abstention, with
+    #: ``scoring: slot_logprobs`` only (``LlmBackend.take_slot_score_counts``):
+    #: those the backend predicted for the records this run wrote. Restored
+    #: records and sentences over ``max_tokens`` are not among them.
+    slot_scores: dict = field(default_factory=dict)
     #: With a checkpoint: its path, the checkpoint resumed from and counts.
     checkpoint: Optional[dict] = None
 
@@ -313,6 +318,8 @@ class FileReport:
             d["checkpoint"] = dict(self.checkpoint)
         if self.requests:
             d["requests"] = dict(self.requests)
+        if self.slot_scores:
+            d["slot_scores"] = {k: dict(v) for k, v in self.slot_scores.items()}
         return d
 
 
@@ -333,6 +340,22 @@ def _take_request_counts(nz: Normalizer, rep: FileReport) -> None:
         return
     for key, value in backend.take_request_counts().items():
         rep.requests[key] = rep.requests.get(key, 0) + value
+
+
+def _take_slot_score_counts(nz: Normalizer) -> dict[str, dict[str, int]]:
+    """Take-and-reset the backend's slots by kind of score, if it counts them."""
+    backend = nz._ensure_backend()
+    if getattr(type(backend), "take_slot_score_counts", None) is None:
+        return {}
+    return backend.take_slot_score_counts()
+
+
+def add_slot_scores(total: dict, counts: dict) -> None:
+    """Add one ``FileReport.slot_scores`` to *total*."""
+    for group, values in counts.items():
+        into = total.setdefault(group, {})
+        for key, value in values.items():
+            into[key] = into.get(key, 0) + value
 
 
 def _validate_record(
@@ -831,6 +854,7 @@ def normalize_tokens_file(
             # raised; it must not be charged to this one.
             _take_backend_counters(nz)
             _take_request_counts(nz, FileReport(input_path, output_path))
+            _take_slot_score_counts(nz)
             records = _iter_token_records(
                 input_path, order=order, require_ids=require_ids,
             )
@@ -944,6 +968,7 @@ def normalize_tokens_file(
                 for key, value in _take_backend_counters(nz).items():
                     rep.backend_counters[key] = (
                         rep.backend_counters.get(key, 0) + value)
+                add_slot_scores(rep.slot_scores, _take_slot_score_counts(nz))
                 for i, (record, norm_tokens) in enumerate(zip(batch, normalized)):
                     raw_tokens = record["tokens"]
                     rep.tokens += len(raw_tokens)

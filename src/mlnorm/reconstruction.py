@@ -36,6 +36,7 @@ def classify_ops(
     candidate_sources: Optional[list[str]] = None,
     abstained: Optional[list[bool]] = None,
     alternatives: Optional[list[list[Candidate]]] = None,
+    score_kinds: Optional[list[Optional[str]]] = None,
 ) -> list[NormalizedToken]:
     """
     Classify each token's edit operation from its output (§9.1).
@@ -58,6 +59,7 @@ def classify_ops(
         abstained: Whether shared abstention reverted each token.
         alternatives: Runner-up candidates per token (only when the caller
             requested candidates).
+        score_kinds: What each score stands for (``Candidate.score_kind``).
 
     Returns:
         List of NormalizedToken with classified ops.
@@ -101,6 +103,7 @@ def classify_ops(
             candidate_source=candidate_sources[i] if candidate_sources else "",
             abstained=abstained[i] if abstained else False,
             alternatives=list(alternatives[i]) if alternatives else [],
+            score_kind=score_kinds[i] if score_kinds else None,
         ))
 
         prev_op = op
@@ -353,6 +356,7 @@ def apply_merge_repair(
                         abstained=tail.abstained,
                         decision_trace=tail.decision_trace,
                         alternatives=tail.alternatives,
+                        score_kind=tail.score_kind,
                     )
 
     return normalized_tokens
@@ -429,6 +433,7 @@ def reconstruct_normalized(
     candidate_sources: Optional[list[str]] = None,
     abstained: Optional[list[bool]] = None,
     alternatives: Optional[list[list[Candidate]]] = None,
+    score_kinds: Optional[list[Optional[str]]] = None,
 ) -> NormalizationResult:
     """
     Full Stage 5 pipeline: classify ops → reconstruct → compute alignment (§9, §10).
@@ -448,6 +453,7 @@ def reconstruct_normalized(
         candidate_sources: Candidate source per token (provenance).
         abstained: Whether shared abstention reverted each token.
         alternatives: Runner-up candidates per token (only when requested).
+        score_kinds: What each score stands for (``Candidate.score_kind``).
 
     Returns:
         A NormalizationResult with the normalized text, tokens, and optional alignment.
@@ -455,7 +461,7 @@ def reconstruct_normalized(
     normalized_tokens = classify_ops(
         tokens, outputs, scores, profile,
         backends=backends, candidate_sources=candidate_sources,
-        abstained=abstained, alternatives=alternatives,
+        abstained=abstained, alternatives=alternatives, score_kinds=score_kinds,
     )
 
     if merge_repair:

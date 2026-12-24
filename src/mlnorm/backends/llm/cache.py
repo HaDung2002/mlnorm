@@ -13,9 +13,10 @@ import json
 import logging
 import sqlite3
 import threading
-from typing import Optional
+from typing import Optional, Sequence
 
 from mlnorm.backends.llm.providers import CompletionStatus, LlmResponse
+from mlnorm.backends.llm.slot_scores import TokenLogprobs
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +27,15 @@ logger = logging.getLogger(__name__)
 #: this contract — which carries no completion status — can be read under it.
 CACHE_CONTRACT = 2
 _COMPLETION_TABLE = "completion_cache_v2"
+
+#: The ``logprob_detail`` of a completion-gated entry that also keeps the
+#: log-probability of every token (``LlmResponse.token_logprobs``), not only
+#: their mean. Such entries have a key and a table of their own: one without
+#: the tokens is a miss for a caller that needs them, and stays as it is for
+#: the runs that replay it. What is kept is what the provider reported, never a
+#: score made from it, so that another formula needs no new model call.
+TOKEN_LOGPROBS_DETAIL = "token-logprobs/1"
+_DETAIL_TABLE = "completion_cache_slot_v1"
 
 
 # ---------------------------------------------------------------------------
@@ -45,6 +55,7 @@ def _make_cache_key(
     protocol: Optional[str] = None,
     contract: Optional[int] = None,
     request_format: Optional[str] = None,
+    logprob_detail: Optional[str] = None,
 ) -> str:
     """Create a deterministic cache key from request parameters.
 
@@ -62,7 +73,8 @@ def _make_cache_key(
     what shaped the request beyond its text — the prompt version and the
     provider-side response format (none, or a JSON Schema by hash) — so a
     reply produced without a schema is never replayed for a request that
-    asked for one, or the reverse.
+    asked for one, or the reverse. ``logprob_detail`` names what an entry
+    keeps of the log-probabilities beyond their mean (``TOKEN_LOGPROBS_DETAIL``).
     """
     fields = {
         "provider": provider,
@@ -81,6 +93,8 @@ def _make_cache_key(
         fields["cache_contract"] = contract
     if request_format is not None:
         fields["request_format"] = request_format
+    if logprob_detail is not None:
+        fields["logprob_detail"] = logprob_detail
     payload = json.dumps(fields, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -104,6 +118,7 @@ class LlmCache:
         self._conn: Optional[sqlite3.Connection] = None
         self._lock = threading.Lock()
         self._completion_table_ready = False
+        self._detail_table_ready = False
 
     def _ensure_completion_table(self, conn: sqlite3.Connection) -> None:
         """Create the completion-gated table on first use (not for string mode)."""
@@ -129,6 +144,40 @@ class LlmCache:
         )
         conn.commit()
         self._completion_table_ready = True
+
+    def _ensure_detail_table(self, conn: sqlite3.Connection) -> None:
+        """Create the table of entries with token log-probabilities on first use."""
+        if self._detail_table_ready:
+            return
+        # raw_content: the message before it was trimmed to response_text.
+        # token_lengths, token_logprobs: JSON lists with one element per token,
+        # tokens without text included. As JSON, since a REAL column turns NaN
+        # into NULL and -0.0 into 0.0. token_problem: why there are none.
+        conn.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {_DETAIL_TABLE} (
+                key               TEXT PRIMARY KEY,
+                response_text     TEXT NOT NULL,
+                logprob           REAL,
+                prompt_tokens     INTEGER DEFAULT 0,
+                completion_tokens INTEGER DEFAULT 0,
+                completion        TEXT NOT NULL,
+                finish_reason     TEXT,
+                completion_detail TEXT,
+                raw_content       TEXT NOT NULL,
+                token_lengths     TEXT NOT NULL,
+                token_logprobs    TEXT NOT NULL,
+                token_problem     TEXT,
+                checksum          TEXT NOT NULL,
+                provider          TEXT,
+                model             TEXT,
+                protocol          TEXT,
+                created_at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.commit()
+        self._detail_table_ready = True
 
     def _ensure_db(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -168,6 +217,7 @@ class LlmCache:
         protocol: Optional[str] = None,
         completion: bool = False,
         request_format: Optional[str] = None,
+        logprob_detail: Optional[str] = None,
     ) -> Optional[LlmResponse]:
         """Look up a cached response.  Returns ``None`` on cache miss.
 
@@ -175,15 +225,19 @@ class LlmCache:
         the stored completion metadata comes back with the text. The caller
         still runs the response through the same completion gate and
         validator as a fresh one.
+
+        With *logprob_detail* as well, only entries that keep the token
+        log-probabilities are consulted, and they come back exactly as stored.
         """
+        _check_detail(logprob_detail, completion)
         if completion:
-            return self._get_completed(
-                _make_cache_key(
-                    provider, model, system, user, temperature, seed,
-                    max_tokens, endpoint, logprobs, protocol, CACHE_CONTRACT,
-                    request_format,
-                )
+            key = _make_cache_key(
+                provider, model, system, user, temperature, seed,
+                max_tokens, endpoint, logprobs, protocol, CACHE_CONTRACT,
+                request_format, logprob_detail,
             )
+            return (self._get_completed(key) if logprob_detail is None
+                    else self._get_detailed(key))
         key = _make_cache_key(
             provider, model, system, user, temperature, seed, max_tokens,
             endpoint, logprobs, protocol,
@@ -221,6 +275,7 @@ class LlmCache:
         protocol: Optional[str] = None,
         completion: bool = False,
         request_format: Optional[str] = None,
+        logprob_detail: Optional[str] = None,
     ) -> bool:
         """Store a response in the cache (upsert); return whether it was stored.
 
@@ -228,7 +283,12 @@ class LlmCache:
         metadata, in the completion-gated table — only if its generation was
         confirmed complete. A truncated, refused, unsupported or unknown one is
         never stored, so it can never be replayed as a finished answer.
+
+        With *logprob_detail* as well, the token log-probabilities are stored
+        too, and a response that carries none is not stored: every replay
+        would be missing what this caller needs.
         """
+        _check_detail(logprob_detail, completion)
         if completion:
             if response.completion is not CompletionStatus.COMPLETE:
                 logger.debug(
@@ -236,14 +296,18 @@ class LlmCache:
                     response.completion.value, response.finish_reason,
                 )
                 return False
+            if logprob_detail is not None and response.token_logprobs is None:
+                logger.debug("Cache SKIP: no token log-probabilities to store")
+                return False
             # The protocol column is informational: it also records the
             # request format, for tracing an entry back to prompt and schema.
             label = protocol if request_format is None else f"{protocol}; {request_format}"
-            self._put_completed(
+            store = self._put_completed if logprob_detail is None else self._put_detailed
+            store(
                 _make_cache_key(
                     provider, model, system, user, temperature, seed,
                     max_tokens, endpoint, logprobs, protocol, CACHE_CONTRACT,
-                    request_format,
+                    request_format, logprob_detail,
                 ),
                 response, provider, model, label,
             )
@@ -311,6 +375,7 @@ class LlmCache:
         protocol: Optional[str] = None,
         completion: bool = False,
         request_format: Optional[str] = None,
+        logprob_detail: Optional[str] = None,
     ) -> bool:
         """
         Remove the one completion-gated entry these arguments name (same key
@@ -326,12 +391,17 @@ class LlmCache:
         key = _make_cache_key(
             provider, model, system, user, temperature, seed, max_tokens,
             endpoint, logprobs, protocol, CACHE_CONTRACT, request_format,
+            logprob_detail,
         )
         with self._lock:
             conn = self._ensure_db()
-            self._ensure_completion_table(conn)
-            cursor = conn.execute(
-                f"DELETE FROM {_COMPLETION_TABLE} WHERE key = ?", (key,))
+            if logprob_detail is None:
+                table = _COMPLETION_TABLE
+                self._ensure_completion_table(conn)
+            else:
+                table = _DETAIL_TABLE
+                self._ensure_detail_table(conn)
+            cursor = conn.execute(f"DELETE FROM {table} WHERE key = ?", (key,))
             conn.commit()
         logger.debug("Cache DISCARD (completion-gated) for key %s", key[:12])
         return cursor.rowcount > 0
@@ -358,12 +428,110 @@ class LlmCache:
             conn.commit()
         logger.debug("Cache STORE (completion-gated) for key %s", key[:12])
 
+    def _get_detailed(self, key: str) -> Optional[LlmResponse]:
+        """
+        The entry with its token log-probabilities, or ``None`` if there is
+        none or it is damaged.
+
+        Any other change to an answer is caught by the validator, but a changed
+        length or log-probability would only show as another score. So the
+        stored values are compared with their checksum, and a damaged entry is
+        a miss: it is left in place until a new response replaces it.
+        """
+        # Read as bytes: text that is not valid UTF-8 cannot be fetched as text.
+        columns = ", ".join(f"CAST({name} AS BLOB)" for name in _CHECKED_COLUMNS)
+        with self._lock:
+            conn = self._ensure_db()
+            self._ensure_detail_table(conn)
+            row = conn.execute(
+                f"SELECT logprob, prompt_tokens, completion_tokens, "
+                f"CAST(checksum AS BLOB), {columns} "
+                f"FROM {_DETAIL_TABLE} WHERE key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return None
+        logprob, prompt_tokens, completion_tokens, checksum, *checked = row
+        if checksum != _checksum(key, checked).encode("ascii"):
+            logger.warning(
+                "llm: cache entry %s is damaged (its content does not match its "
+                "checksum) and is not used", key[:12])
+            return None
+        text, completion, finish_reason, detail, content, lengths, logprobs, problem = (
+            None if value is None else value.decode("utf-8") for value in checked)
+        logger.debug("Cache HIT (with token logprobs) for key %s", key[:12])
+        return LlmResponse(
+            text=text,
+            logprob=logprob,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            completion=CompletionStatus.parse(completion),
+            finish_reason=finish_reason,
+            completion_detail=detail,
+            source="cache",
+            token_logprobs=TokenLogprobs(
+                content, tuple(json.loads(lengths)), tuple(json.loads(logprobs)), problem),
+        )
+
+    def _put_detailed(
+        self, key: str, response: LlmResponse, provider: str, model: str,
+        protocol: Optional[str],
+    ) -> None:
+        tokens = response.token_logprobs
+        checked = (
+            response.text, response.completion.value, response.finish_reason,
+            response.completion_detail, tokens.content,
+            json.dumps(tokens.lengths, separators=(",", ":")),
+            json.dumps(tokens.logprobs, separators=(",", ":"), allow_nan=False),
+            tokens.problem,
+        )
+        checksum = _checksum(
+            key, [None if value is None else value.encode("utf-8") for value in checked])
+        with self._lock:
+            conn = self._ensure_db()
+            self._ensure_detail_table(conn)
+            conn.execute(
+                f"INSERT OR REPLACE INTO {_DETAIL_TABLE} "
+                f"(key, {', '.join(_CHECKED_COLUMNS)}, checksum, logprob, "
+                f" prompt_tokens, completion_tokens, provider, model, protocol) "
+                f"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    key, *checked, checksum, response.logprob,
+                    response.prompt_tokens, response.completion_tokens,
+                    provider, model, protocol,
+                ),
+            )
+            conn.commit()
+        logger.debug("Cache STORE (with token logprobs) for key %s", key[:12])
+
     def close(self) -> None:
         """Close the database connection."""
         if self._conn is not None:
             self._conn.close()
             self._conn = None
             self._completion_table_ready = False
+            self._detail_table_ready = False
+
+
+#: The columns of ``_DETAIL_TABLE`` that decide an answer or its score, in the
+#: order of its checksum.
+_CHECKED_COLUMNS = (
+    "response_text", "completion", "finish_reason", "completion_detail",
+    "raw_content", "token_lengths", "token_logprobs", "token_problem",
+)
+
+
+def _checksum(key: str, values: Sequence[Optional[bytes]]) -> str:
+    """SHA-256 of the key and *values*, each with its length (NULL has none)."""
+    digest = hashlib.sha256(key.encode("ascii"))
+    for value in values:
+        digest.update(b"NULL;" if value is None else b"%d:%b;" % (len(value), value))
+    return digest.hexdigest()
+
+
+def _check_detail(logprob_detail: Optional[str], completion: bool) -> None:
+    if logprob_detail is not None and not completion:
+        raise ValueError("logprob_detail is kept for completion-gated entries only")
 
 
 # ---------------------------------------------------------------------------

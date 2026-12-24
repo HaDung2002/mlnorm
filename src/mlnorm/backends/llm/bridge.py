@@ -10,7 +10,7 @@ alignment transitions.
 from __future__ import annotations
 
 from mlnorm.backend import Candidate, TokenPrediction
-from mlnorm.models import Token
+from mlnorm.models import SCORE_CONVENTION, SCORE_PLACEHOLDER, Token
 
 
 def _rejoin_tokens(tokens: list[Token]) -> str:
@@ -230,6 +230,9 @@ def _bridge_to_tokens(
     Uses monotonic DP alignment to map whitespace-split output words to
     input tokens based on character-level edit distance. Supports COPY,
     SUB, SPLIT, MERGE, and DELETE operations.
+
+    A word has no score of its own here: 1.0 for a token that is unchanged and
+    0.5 for any other are fixed numbers, and labelled as such.
     """
     if not tokens:
         return []
@@ -239,7 +242,7 @@ def _bridge_to_tokens(
     # Identical -> all copies (fast path)
     if output == input_text:
         return [
-            TokenPrediction(i, [Candidate(tok.text, 1.0, "copy")], "llm",
+            TokenPrediction(i, [Candidate(tok.text, 1.0, "copy", SCORE_CONVENTION)], "llm",
                             copy_score=1.0)
             for i, tok in enumerate(tokens)
         ]
@@ -250,7 +253,7 @@ def _bridge_to_tokens(
     if not output_words:
         # Empty output -> all copies
         return [
-            TokenPrediction(i, [Candidate(tok.text, 0.5, "copy")], "llm",
+            TokenPrediction(i, [Candidate(tok.text, 0.5, "copy", SCORE_PLACEHOLDER)], "llm",
                             copy_score=0.5)
             for i, tok in enumerate(tokens)
         ]
@@ -266,13 +269,13 @@ def _bridge_to_tokens(
 
         if out_start == out_end:
             # DELETE — no output for this token, keep as empty (merge tail)
-            cand = Candidate("", 0.5, "llm")
+            cand = Candidate("", 0.5, "llm", SCORE_PLACEHOLDER)
         else:
             aligned_text = " ".join(output_words[out_start:out_end])
             if aligned_text == tok.text:
-                cand = Candidate(tok.text, 1.0, "copy")
+                cand = Candidate(tok.text, 1.0, "copy", SCORE_CONVENTION)
             else:
-                cand = Candidate(aligned_text, 0.5, "llm")
+                cand = Candidate(aligned_text, 0.5, "llm", SCORE_PLACEHOLDER)
 
         preds.append(TokenPrediction(i, [cand], "llm"))
 

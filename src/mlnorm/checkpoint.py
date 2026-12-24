@@ -312,12 +312,18 @@ def backend_identity(nz, config_snapshot: Optional[dict] = None, *,
     if lang is not None and callable(effective):
         identity["effective"] = effective(lang)
     if identity["backend"] == "llm":
-        identity["versions"] = _llm_versions()
+        identity["versions"] = _llm_versions(cfg)
     return _jsonable(identity)
 
 
-def _llm_versions() -> dict:
-    """The LLM prompt, protocol and schema versions: a new prompt changes answers."""
+def _llm_versions(cfg: Any) -> dict:
+    """
+    The LLM prompt, protocol and schema versions: a new prompt changes answers.
+
+    With ``scoring: slot_logprobs`` also ``slot_score``, the rule that makes a
+    score: it decides which answers ``abstain_below`` keeps. Other settings are
+    recorded without it, so that their checkpoints stay resumable.
+    """
     from mlnorm.backends.llm.parsing import (
         TOKEN_SCHEMA_VERSION, TOKEN_TARGET_SCHEMA_VERSION,
     )
@@ -326,6 +332,7 @@ def _llm_versions() -> dict:
         TOKEN_BLANK_OUT_RECOVERY_VERSION, TOKEN_RECOVERY_SCHEDULE_VERSION,
         TOKEN_SRC_B64_RECOVERY_VERSION, TOKEN_SRC_RECOVERY_VERSION,
     )
+    from mlnorm.backends.llm.slot_scores import TOKEN_SLOT_SCORE_VERSION
     return {
         "prompt": TOKEN_PROMPT_VERSION, "protocol": TOKEN_PROTOCOL,
         "schema": TOKEN_SCHEMA_VERSION, "recovery_schema": TOKEN_TARGET_SCHEMA_VERSION,
@@ -333,6 +340,8 @@ def _llm_versions() -> dict:
         "src_b64_recovery": TOKEN_SRC_B64_RECOVERY_VERSION,
         "recovery_schedule": TOKEN_RECOVERY_SCHEDULE_VERSION,
         "blank_out_recovery": TOKEN_BLANK_OUT_RECOVERY_VERSION,
+        **({"slot_score": TOKEN_SLOT_SCORE_VERSION}
+           if getattr(cfg, "scoring", None) == "slot_logprobs" else {}),
     }
 
 
@@ -407,7 +416,7 @@ def _resolved_identity(backend: Any, kwargs: Optional[dict], lang: Optional[str]
     if lang is not None and callable(effective):
         out["effective"] = effective(lang)
     if name == "llm":
-        out["versions"] = _llm_versions()
+        out["versions"] = _llm_versions(cfg)
     return out
 
 

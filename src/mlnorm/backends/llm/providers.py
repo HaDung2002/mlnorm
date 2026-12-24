@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Optional, Sequence
 
 from mlnorm.backend import BackendContractError
+from mlnorm.backends.llm.slot_scores import TokenLogprobs
 from mlnorm.resource_registry import (
     check_remote_api_allowed,
     get_current_manifest,
@@ -80,6 +81,11 @@ class LlmResponse:
     provenance: Optional[dict] = None
     #: ``"provider"`` for a fresh response, ``"cache"`` for a cache hit.
     source: str = "provider"
+    #: The log-probability of each token with its place in the text, which
+    #: ``logprob`` (their mean, ``None`` if a token has no value) cannot be
+    #: taken apart into. ``None`` when the response carried none, or the adapter
+    #: does not report them (``LlmProvider.supports_token_logprobs``).
+    token_logprobs: Optional[TokenLogprobs] = None
 
 
 @dataclass(frozen=True)
@@ -198,6 +204,11 @@ def retry_after_seconds(exc: BaseException) -> Optional[float]:
 class LlmProvider(ABC):
     """Abstract base for LLM provider adapters."""
     supports_logprobs: bool = False
+    #: ``complete(..., logprobs=True)`` also fills ``LlmResponse.token_logprobs``
+    #: when the server returns log-probabilities. Separate from
+    #: ``supports_logprobs``: an adapter that reports only their mean keeps
+    #: working as before.
+    supports_token_logprobs: bool = False
     supports_seed: bool = False
     #: Accepts ``complete(..., response_format=...)`` with an OpenAI-style
     #: ``{"type": "json_schema", ...}`` (Structured Outputs). Providers that
@@ -331,6 +342,7 @@ class OpenAIProvider(LlmProvider):
     Also used as the ``local`` provider with a custom ``endpoint``.
     """
     supports_logprobs = True
+    supports_token_logprobs = True
     supports_seed = True
     supports_json_schema = True
 
@@ -357,6 +369,7 @@ class OpenAIProvider(LlmProvider):
         self._luna_medium = model == "gpt-6-luna"
         if self._luna_medium:
             self.supports_logprobs = False
+            self.supports_token_logprobs = False
             self.supports_seed = False
 
     def _get_client(self):
@@ -444,7 +457,7 @@ class OpenAIProvider(LlmProvider):
         choice = choices[0]
         status, reason, detail, text = _openai_completion(choice)
 
-        lp = None
+        lp = token_logprobs = None
         if logprobs and self.supports_logprobs and choice.logprobs and choice.logprobs.content:
             tokens = choice.logprobs.content
             values = [t.logprob for t in tokens]
@@ -453,6 +466,7 @@ class OpenAIProvider(LlmProvider):
             # one, would be a number the model did not give.
             if all(isinstance(value, (int, float)) for value in values):
                 lp = sum(values) / len(values)
+            token_logprobs = _openai_token_logprobs(choice, tokens)
 
         return LlmResponse(
             text=text,
@@ -463,7 +477,46 @@ class OpenAIProvider(LlmProvider):
             finish_reason=reason,
             completion_detail=detail,
             provenance=provenance,
+            token_logprobs=token_logprobs,
         )
+
+
+def _openai_token_logprobs(choice, tokens) -> Optional[TokenLogprobs]:
+    """
+    The log-probabilities in *tokens* (``choice.logprobs.content``) with the
+    text each one stands for, checked against the exact message content.
+
+    ``None`` without text content. The SDK does not validate a server's
+    response, so any field can be missing or of another type; that is recorded
+    in the result and never raised, since the answer itself may be fine.
+    """
+    content = getattr(getattr(choice, "message", None), "content", None)
+    if not isinstance(content, str):
+        return None
+    return TokenLogprobs.from_tokens(
+        content, ((_openai_token_bytes(t), getattr(t, "logprob", None)) for t in tokens))
+
+
+def _openai_token_bytes(token) -> Optional[bytes]:
+    """
+    The UTF-8 bytes of one logprobs entry.
+
+    ``bytes`` first: a token can hold part of a character, which the string
+    ``token`` cannot show. It is optional in the API ("null if there is no
+    bytes representation"), and then the string stands for itself; whether the
+    tokens really spell the content is checked on the whole reply.
+    """
+    values = getattr(token, "bytes", None)
+    if values is not None:
+        try:
+            return bytes(values) if isinstance(values, (list, tuple)) else None
+        except (TypeError, ValueError):              # not integers from 0 to 255
+            return None
+    text = getattr(token, "token", None)
+    try:
+        return text.encode("utf-8") if isinstance(text, str) else None
+    except UnicodeEncodeError:
+        return None
 
 
 def _str_or_none(value) -> Optional[str]:

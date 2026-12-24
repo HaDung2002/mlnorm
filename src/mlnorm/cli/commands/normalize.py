@@ -7,6 +7,7 @@ import json
 import os
 import sys
 
+from mlnorm.backend import exports_score_kind
 from mlnorm.cli.errors import run_failure_message
 from mlnorm.cli.normalizer_config import (
     FeatureSet,
@@ -80,6 +81,8 @@ def _run_normalize(args: argparse.Namespace) -> None:
     else:
         normalize_many = nz.normalize_batch
 
+    with_score_kind = exports_score_kind(nz._ensure_backend())
+
     def _write(result) -> None:
         if args.format == "jsonl":
             record = {
@@ -98,6 +101,7 @@ def _run_normalize(args: argparse.Namespace) -> None:
                         "output": t.output,
                         "op": t.op.value,
                         "score": t.score,
+                        **({"score_kind": t.score_kind} if with_score_kind else {}),
                         "backend": t.backend,
                         "candidate_source": t.candidate_source,
                         "abstained": t.abstained,

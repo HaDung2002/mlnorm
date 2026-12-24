@@ -23,7 +23,8 @@ from dataclasses import dataclass, replace
 from typing import Any, Optional, Sequence
 
 from mlnorm.models import (
-    DELETION_SOURCE, Candidate, TextPrediction, Token, TokenPrediction,
+    DELETION_SOURCE, SCORE_CONVENTION, SCORE_UNAVAILABLE, Candidate,
+    TextPrediction, Token, TokenPrediction,
 )
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,7 @@ __all__ = [
     "apply_abstention",
     "list_backends",
     "make_backend",
+    "meets_score_threshold",
     "register_backend",
     "validate_predictions",
     "validate_text_predictions",
@@ -95,7 +97,7 @@ class PredictOptions:
             ``candidates`` always holds exactly one entry when False, so
             callers can rely on it either way. Abstention does not depend on
             it — the identity score travels in ``TokenPrediction.copy_score``.
-        abstain_below: Confidence threshold for leave-as-is (None disables).
+        abstain_below: Score threshold for leave-as-is (None disables).
         abstain_margin: Min margin of the top candidate over the copy score.
             Requires a backend that reports ``copy_score`` (see §3.4).
         strict: Treat an execution failure as a failure rather than filling
@@ -584,6 +586,15 @@ class Backend(ABC):
             or lang in self.capabilities.languages
         )
 
+    def exports_score_kind(self) -> bool:
+        """
+        Whether a file that records this backend's scores also says what each
+        one stands for (``score_kind`` next to ``score``). False: the records
+        keep the fields they always had. True for a mode whose scores cannot be
+        read without it (LLM ``scoring: slot_logprobs``).
+        """
+        return False
+
     #: With ``Normalizer.normalize_tokens(strip_punct=True)``: whether the
     #: stripped RAW prefix/suffix is put back only where a changed prediction
     #: does not already reproduce it at its edge (boundary-overlap policy,
@@ -835,11 +846,33 @@ def resolve_copy_score(pred: TokenPrediction, raw: str) -> Optional[float]:
     Prefers the explicit ``copy_score`` field; falls back to an identity
     candidate in the candidate list (which only exists when the caller
     asked for candidates). ``None`` means "this backend cannot score the
-    identity option" — it is deliberately *not* coerced to 0.0.
+    identity option" — it is deliberately *not* coerced to 0.0, and the number
+    of a candidate without a score is not one either.
     """
     if pred.copy_score is not None:
         return pred.copy_score
-    return next((c.score for c in pred.candidates if c.text == raw), None)
+    return next((c.score for c in pred.candidates
+                 if c.text == raw and c.score_kind != SCORE_UNAVAILABLE), None)
+
+
+def exports_score_kind(backend) -> bool:
+    """:meth:`Backend.exports_score_kind`, False for an object without it."""
+    # Read from the class, so a stand-in object cannot answer in its place.
+    method = getattr(type(backend), "exports_score_kind", None)
+    return callable(method) and method(backend) is True
+
+
+def meets_score_threshold(pred: TokenPrediction, threshold: float) -> bool:
+    """
+    Whether *pred* has a score and it is at least *threshold*.
+
+    A prediction without a score (``score_kind`` ``"unavailable"``) meets no
+    threshold, zero and negative ones included: the number it carries is not a
+    score, so comparing it would let through what nothing vouches for. Every
+    decision that needs a score asks here, so that all of them agree.
+    """
+    return (getattr(pred, "score_kind", None) != SCORE_UNAVAILABLE
+            and pred.score >= threshold)
 
 
 # Backends already warned about for an unusable abstain_margin.
@@ -854,10 +887,11 @@ def apply_abstention(
     """
     Apply abstention logic *after* predict, uniformly across backends (§3.4).
 
-    If the top candidate differs from the raw token and the confidence is
+    If the top candidate differs from the raw token and its score is
     too low (below ``abstain_below``) or its margin over the copy score is
     too small (below ``abstain_margin``), the prediction is reverted to a
-    copy of the raw token.
+    copy of the raw token. With ``abstain_below`` set, a change without a
+    score is reverted too (:func:`meets_score_threshold`).
 
     ``abstain_margin`` needs a real identity score. When the backend cannot
     supply one (``copy_score is None`` and no identity candidate), the
@@ -881,8 +915,11 @@ def apply_abstention(
 
     copy_score = resolve_copy_score(pred, raw)
 
-    below = (
-        opt.abstain_below is not None and top.score < opt.abstain_below
+    below = opt.abstain_below is not None and not (
+        meets_score_threshold(pred, opt.abstain_below)
+        # No score is below NaN, so with it scored changes were always kept.
+        or (math.isnan(opt.abstain_below)
+            and top.score_kind != SCORE_UNAVAILABLE)
     )
 
     margin = False
@@ -905,9 +942,11 @@ def apply_abstention(
         # one, and 0.0 ("unscored copy") when it does not.
         copy_cand = Candidate(
             raw, copy_score if copy_score is not None else 0.0, "copy",
+            None if top.score_kind is None else SCORE_CONVENTION,
         )
         # Keep the rejected prediction as a runner-up only when the caller
         # asked for candidates — otherwise the single-candidate contract holds.
+        # It keeps its own score_kind.
         candidates = (
             [copy_cand, *pred.candidates] if opt.return_candidates else [copy_cand]
         )

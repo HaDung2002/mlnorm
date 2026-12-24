@@ -259,6 +259,15 @@ def _sum_requests(reports) -> dict:
     return total
 
 
+def _sum_slot_scores(reports) -> dict:
+    from mlnorm.runners import add_slot_scores
+
+    total: dict = {}
+    for r in reports:
+        add_slot_scores(total, r.slot_scores)
+    return total
+
+
 def _collect_artifact_info(nz, lang: str) -> dict:
     """Describe the artifact the backend actually loaded, for the manifest."""
     info: dict = {"requested_lang": lang}
@@ -358,6 +367,7 @@ def _open_llm_trace(args, nz):
     """
     from mlnorm.backends.llm.parsing import TOKEN_SCHEMA_VERSION
     from mlnorm.backends.llm.prompts import TOKEN_PROMPT_VERSION, TOKEN_PROTOCOL
+    from mlnorm.backends.llm.slot_scores import TOKEN_SLOT_SCORE_VERSION
     from mlnorm.llm_trace import (
         TRACE_FORMAT, LlmTraceError, TraceWriter, backend_settings,
     )
@@ -379,7 +389,9 @@ def _open_llm_trace(args, nz):
             "backend_settings": backend_settings(backend.cfg),
             "versions": {"trace_format": TRACE_FORMAT, "mlnorm": _version(),
                          "prompt": TOKEN_PROMPT_VERSION, "protocol": TOKEN_PROTOCOL,
-                         "schema": TOKEN_SCHEMA_VERSION},
+                         "schema": TOKEN_SCHEMA_VERSION,
+                         **({"slot_score": TOKEN_SLOT_SCORE_VERSION}
+                            if backend.cfg.scoring == "slot_logprobs" else {})},
             "observability": {
                 "text": "response.text is exactly what the provider adapter "
                         "handed to the pipeline; provider_metadata."
@@ -942,6 +954,10 @@ def _write_manifest(
             "requests": _sum_requests(reports),
         },
     }
+    slot_scores = _sum_slot_scores(reports)
+    if slot_scores:
+        # Only with the LLM backend's scoring: slot_logprobs.
+        manifest["totals"]["slot_scores"] = slot_scores
     manifest["dictionary"] = manifest["resources"]
     if trace_info is not None:
         manifest["llm_trace"] = trace_info

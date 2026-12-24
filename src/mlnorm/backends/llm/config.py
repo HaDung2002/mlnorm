@@ -16,7 +16,10 @@ logger = logging.getLogger(__name__)
 # Valid enum values for config fields
 _VALID_MODES = frozenset({"string", "token"})
 _VALID_PROVIDERS = frozenset({"openai", "anthropic", "local", "huggingface"})
-_VALID_SCORING = frozenset({"logprobs", "none"})
+_VALID_SCORING = frozenset({"logprobs", "none", "slot_logprobs"})
+# Providers whose adapter can report each token of a reply with its text and
+# log-probability, which a score per slot is made from.
+_SLOT_SCORING_PROVIDERS = frozenset({"openai", "local"})
 _VALID_ON_REJECT = frozenset({"copy", "mfr", "ufal"})
 _VALID_CACHE = frozenset({"sqlite", "none"})
 _VALID_TORCH_DTYPE = frozenset({"bfloat16", "float16", "float32", "auto", None})
@@ -111,8 +114,11 @@ class LlmConfig:
     temperature: float = 0.0
     seed: Optional[int] = 0
     max_tokens: int = 256
-    # scoring
-    scoring: str = "logprobs"               # logprobs | none
+    # scoring: "logprobs" (default): one score per reply, from its mean
+    # log-probability, for every slot the reply changed. "slot_logprobs" (token
+    # mode, providers openai and local): one per slot, from the tokens of its
+    # own answer; see mlnorm.backends.llm.slot_scores. "none": no scores.
+    scoring: str = "logprobs"               # logprobs | slot_logprobs | none
     self_consistency_k: int = 1             # NOT YET IMPLEMENTED
     # alignment bridge (NOT YET IMPLEMENTED — see _UNIMPLEMENTED_FIELDS)
     bridge: str = "monotonic"
@@ -384,6 +390,20 @@ def validate_config(cfg: LlmConfig) -> None:
             f"Must be one of {sorted(_VALID_SCORING)}. "
             f"'self-consistency' is not yet implemented."
         )
+    if cfg.scoring == "slot_logprobs":
+        if cfg.mode != "token":
+            raise ValueError(
+                f"scoring='slot_logprobs' gives each slot of token mode a score, "
+                f"and mode={cfg.mode!r} has no slots. Use mode: token, or "
+                f"scoring: logprobs."
+            )
+        if cfg.provider not in _SLOT_SCORING_PROVIDERS:
+            raise ValueError(
+                f"scoring='slot_logprobs' is available for providers "
+                f"{sorted(_SLOT_SCORING_PROVIDERS)}, not {cfg.provider!r}: it "
+                f"needs the text and log-probability of every token of a reply. "
+                f"Use scoring: logprobs or none with {cfg.provider!r}."
+            )
     if cfg.on_reject not in _VALID_ON_REJECT:
         raise ValueError(
             f"Invalid on_reject: {cfg.on_reject!r}. "

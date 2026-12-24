@@ -20,7 +20,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
-from typing import Mapping, Optional, Sequence
+from typing import Mapping, NamedTuple, Optional, Sequence
 
 from mlnorm.backend import (
     DELETION_SOURCE,
@@ -36,7 +36,12 @@ from mlnorm.backend import (
     register_backend,
 )
 from mlnorm.backends.llm.bridge import _bridge_to_tokens, _rejoin_tokens
-from mlnorm.backends.llm.cache import CACHE_CONTRACT, _make_cache_key, make_cache
+from mlnorm.backends.llm.cache import (
+    CACHE_CONTRACT,
+    TOKEN_LOGPROBS_DETAIL,
+    _make_cache_key,
+    make_cache,
+)
 from mlnorm.backends.llm.config import LlmConfig, validate_config
 from mlnorm.backends.llm.guards import (
     _apply_guards,
@@ -88,8 +93,22 @@ from mlnorm.backends.llm.providers import (
     retry_after_seconds,
     utf8_token_bound,
 )
+from mlnorm.backends.llm.slot_scores import (
+    TOKEN_SLOT_SCORE_VERSION,
+    UNAVAILABLE_REASONS,
+    SlotScore,
+    TokenLogprobs,
+    score_slots,
+)
 from mlnorm.llm_trace import TRACEABLE_PROVIDERS, LlmTraceError, describe_exception
-from mlnorm.models import Token
+from mlnorm.models import (
+    SCORE_CONVENTION,
+    SCORE_PLACEHOLDER,
+    SCORE_RESPONSE,
+    SCORE_SLOT,
+    SCORE_UNAVAILABLE,
+    Token,
+)
 from mlnorm.protection import protected_category
 
 logger = logging.getLogger(__name__)
@@ -137,6 +156,18 @@ class TokenStructuredOutputError(ValueError):
 
 class TokenAbstentionError(ValueError):
     """Abstention asked of token mode where it could not work as configured."""
+
+
+class TokenSlotScoringError(ValueError):
+    """``scoring: slot_logprobs`` with a provider or reply that has no token logprobs."""
+
+
+class _Scored(NamedTuple):
+    """The score of one slot's answer, as its candidate carries it."""
+    score: float
+    kind: str
+    #: What it was made of, or why there is none (``scoring: slot_logprobs``).
+    slot: Optional[SlotScore] = None
 
 
 def _needs_generation(
@@ -279,6 +310,13 @@ class LlmBackend(Backend):
     (edit/length sanity, passthrough enforcement, abstention) validate the
     output and fall back to a deterministic baseline (copy / MFR / UFAL,
     ``on_reject``) on rejection.
+
+    ``scoring`` decides what the score of a prediction is: ``"logprobs"``
+    (default), one number for a whole reply; ``"slot_logprobs"`` (token mode,
+    providers ``openai`` and ``local``), one for each slot, from the tokens of
+    its own answer (:mod:`mlnorm.backends.llm.slot_scores`); ``"none"``, no
+    score. ``score_kind`` of the prediction says which it is. No score is the
+    probability that an answer is correct.
     """
 
     name = "llm"
@@ -337,10 +375,19 @@ class LlmBackend(Backend):
         # manifest can tell provider calls from cache replays (resume).
         self._request_counts = {"provider": 0, "cache": 0, "no_response": 0}
         self._request_counts_lock = threading.Lock()
+        # Slots by the kind of their score, with scoring: slot_logprobs; taken
+        # the same way. Counted before abstention, which gives a slot without
+        # a score the same label as any other copy.
+        self._slot_score_counts: dict[str, dict[str, int]] = {}
+        self._reset_slot_score_counts()
 
         # Per-call alignment fidelity (depends on predict() code path)
         self._last_fidelity: str = self.capabilities.alignment_fidelity
         self._format_logged = False
+
+    def exports_score_kind(self) -> bool:
+        """With a score per slot, 0.0 can be a score or stand for none."""
+        return self._scores_slots
 
     def take_request_counts(self) -> dict[str, int]:
         """
@@ -355,6 +402,39 @@ class LlmBackend(Backend):
             for key in self._request_counts:
                 self._request_counts[key] = 0
         return taken
+
+    def take_slot_score_counts(self) -> dict[str, dict[str, int]]:
+        """
+        With ``scoring: slot_logprobs``, the slots predicted since the last
+        call, then reset; ``{}`` with any other scoring.
+
+        ``by_kind`` counts them by the ``score_kind`` of the prediction before
+        abstention: ``slot`` (a score of its own), ``unavailable`` (an answer
+        without a score) and ``convention`` (no answer of the model is used: a
+        slot that was not sent, one the token guard or a fallback copied).
+        ``unavailable_reasons`` divides the second by reason.
+        """
+        if not self._scores_slots:
+            return {}
+        with self._request_counts_lock:
+            taken = self._slot_score_counts
+            self._reset_slot_score_counts()
+        return taken
+
+    def _reset_slot_score_counts(self) -> None:
+        self._slot_score_counts = {
+            "by_kind": dict.fromkeys(
+                (SCORE_SLOT, SCORE_UNAVAILABLE, SCORE_CONVENTION), 0),
+            "unavailable_reasons": dict.fromkeys(UNAVAILABLE_REASONS, 0)}
+
+    def _count_slot_scores(self, preds: Sequence[TokenPrediction],
+                           scores: Mapping[int, _Scored]) -> None:
+        with self._request_counts_lock:
+            for pred in preds:
+                self._slot_score_counts["by_kind"][pred.score_kind] += 1
+                if pred.score_kind == SCORE_UNAVAILABLE:
+                    reason = scores[pred.token_index].slot.reason
+                    self._slot_score_counts["unavailable_reasons"][reason] += 1
 
     def _count_response(self, source: str) -> None:
         with self._request_counts_lock:
@@ -387,9 +467,13 @@ class LlmBackend(Backend):
 
         * ``abstain_margin``: it measures the top candidate against a copy
           score, which the LLM never reports for a changed token;
+        * ``abstain_below: NaN`` with ``scoring: slot_logprobs``: no score can
+          be compared with it, so abstention would silently be off. The other
+          modes keep accepting it;
         * ``abstain_below`` without model scores: with ``scoring: none`` or a
           provider that returns no logprobs, every prediction carries the
-          placeholder 0.5, which is not a confidence.
+          placeholder 0.5, which is not a confidence. With ``scoring:
+          slot_logprobs``, a provider that does not report the tokens.
 
         String mode is untouched: there YAML ``abstain_below`` is a guard on
         the sentence score (``guards._apply_guards``).
@@ -409,6 +493,11 @@ class LlmBackend(Backend):
                 f"token mode: it compares a prediction with a copy score, and "
                 f"this backend reports none. Remove --abstain-margin.")
         if value is not None:
+            if self._scores_slots and math.isnan(value):
+                raise TokenAbstentionError(
+                    f"abstain_below={value} (from {source}) is not a number, so "
+                    f"no score can be compared with it. Give a number, or remove "
+                    f"abstain_below to run without abstention.")
             if self._provider is None and self._unconfigured_token_limits():
                 # No request with a target can run under this config:
                 # _predict_token_mode() refuses it (missing limits) before a
@@ -418,7 +507,9 @@ class LlmBackend(Backend):
                 # credential first.
                 return replace(options, abstain_below=value)
             provider = self._get_provider()
-            if self.cfg.scoring != "logprobs" or not provider.supports_logprobs:
+            if self._scores_slots:
+                self._require_token_logprobs(provider)
+            elif self.cfg.scoring != "logprobs" or not provider.supports_logprobs:
                 raise TokenAbstentionError(
                     f"abstain_below={value} (from {source}) needs model scores, "
                     f"but this configuration produces none (scoring="
@@ -585,7 +676,7 @@ class LlmBackend(Backend):
     def _cache_key_args(
         self, system: str, user: str, max_tokens: int, logprobs: bool,
         protocol: Optional[str], completion_gated: bool,
-        request_format: Optional[str],
+        request_format: Optional[str], logprob_detail: Optional[str] = None,
     ) -> tuple[tuple, dict]:
         """The (positional, keyword) arguments naming one cache entry."""
         return (
@@ -593,7 +684,7 @@ class LlmBackend(Backend):
              self.cfg.temperature, self.cfg.seed, max_tokens),
             {"endpoint": self.cfg.endpoint, "logprobs": logprobs,
              "protocol": protocol, "completion": completion_gated,
-             "request_format": request_format},
+             "request_format": request_format, "logprob_detail": logprob_detail},
         )
 
     def _cached_complete(
@@ -605,6 +696,7 @@ class LlmBackend(Backend):
         completion_gated: bool = False,
         response_format: Optional[dict] = None,
         request_format: Optional[str] = None,
+        logprob_detail: Optional[str] = None,
         call_log: Optional[list] = None,
         store: bool = True,
         use_cache: bool = True,
@@ -648,13 +740,16 @@ class LlmBackend(Backend):
         entry written before that contract — is a miss. A hit still goes
         through the caller's completion gate and validator. String mode keeps
         the old cache behavior.
+
+        *logprob_detail* (with *completion_gated*) asks for entries that keep
+        the token log-probabilities; an entry without them is then a miss.
         """
         max_tokens = max_tokens or self.cfg.max_tokens
         cache = self._get_cache()
         provider = self._get_provider()
         key_args, key_kwargs = self._cache_key_args(
             system, user, max_tokens, logprobs, protocol, completion_gated,
-            request_format,
+            request_format, logprob_detail,
         )
 
         # Cache check
@@ -670,6 +765,7 @@ class LlmBackend(Backend):
                     *key_args, key_kwargs["endpoint"], logprobs, protocol,
                     CACHE_CONTRACT if completion_gated else None,
                     request_format if completion_gated else None,
+                    logprob_detail,
                 )
             call_log.append(lookup)
         if cached is not None:
@@ -780,8 +876,47 @@ class LlmBackend(Backend):
     # Scoring helper
     # ------------------------------------------------------------------
 
+    @property
+    def _scores_slots(self) -> bool:
+        """Whether each slot gets a score of its own (``scoring: slot_logprobs``)."""
+        return self.cfg.scoring == "slot_logprobs"
+
+    def _require_token_logprobs(self, provider) -> None:
+        """Refuse a provider that cannot give each slot a score, before any request."""
+        if not (provider.supports_logprobs
+                and getattr(provider, "supports_token_logprobs", False)):
+            raise TokenSlotScoringError(
+                f"llm: scoring='slot_logprobs' is configured, but provider "
+                f"{type(provider).__name__} does not report the log-probability "
+                f"of each token for model {self.cfg.model!r}. Use scoring: none, "
+                f"or a model whose endpoint returns log-probabilities.")
+
+    def _score_answers(
+        self, request: _PlannedRequest, response,
+        answers: Mapping[SlotAddress, Optional[str]],
+    ) -> dict[SlotAddress, _Scored]:
+        """
+        The score of every answer in an accepted reply.
+
+        With ``scoring: slot_logprobs`` each comes from the tokens of its own
+        answer, and one that cannot be made is ``unavailable``, with 0.0 as its
+        number. Otherwise all of them share the score of the reply.
+        """
+        if self._scores_slots:
+            slots = score_slots(response.token_logprobs, answers,
+                                src_field=request.src_field)
+            return {address: _Scored(0.0, SCORE_UNAVAILABLE, slot) if slot.score is None
+                    else _Scored(slot.score, SCORE_SLOT, slot)
+                    for address, slot in slots.items()}
+        scored = (self.cfg.scoring == "logprobs"
+                  and self._get_provider().supports_logprobs
+                  and response.logprob is not None)
+        return dict.fromkeys(answers, _Scored(
+            self._compute_score(response),
+            SCORE_RESPONSE if scored else SCORE_PLACEHOLDER))
+
     def _compute_score(self, response) -> float:
-        """Compute confidence score from response logprobs."""
+        """The score of a whole reply, from its mean log-probability; 0.5 without one."""
         use_logprobs = (
             self.cfg.scoring == "logprobs"
             and self._get_provider().supports_logprobs
@@ -1158,7 +1293,8 @@ class LlmBackend(Backend):
         # Per sentence: token index -> answer (None = explicit deletion), or
         # None as a whole when its request produced no valid answer.
         answers: list[Optional[dict[int, Optional[str]]]] = [{} for _ in units]
-        scores: list[float] = [0.5] * len(units)
+        # Per sentence: token index -> the score of its answer.
+        scores: list[dict[int, _Scored]] = [{} for _ in units]
         unit_request: dict[int, str] = {}           # unit index -> request id
         oversized_units: set[int] = set()
 
@@ -1179,6 +1315,8 @@ class LlmBackend(Backend):
                     f"response_format json_schema; set structured_output: none "
                     f"to run without it."
                 )
+            if self._scores_slots:
+                self._require_token_logprobs(provider)
             if not self._format_logged:
                 logger.info(
                     "LLM token mode: protocol %s, prompt %s, structured_output=%s%s",
@@ -1188,10 +1326,7 @@ class LlmBackend(Backend):
                     if self.cfg.structured_output == "json_schema" else "",
                 )
                 self._format_logged = True
-            use_logprobs = (
-                self.cfg.scoring == "logprobs"
-                and provider.supports_logprobs
-            )
+            use_logprobs = self.cfg.scoring != "none" and provider.supports_logprobs
             budget = self._token_budget(provider)
             requests, oversized = self._plan_token_requests(
                 active, sentences, system, provider, budget,
@@ -1246,7 +1381,7 @@ class LlmBackend(Backend):
                 target-bound schema; ``_specialized_recovery``) that attempt
                 had not used yet — e.g. a truncated first reply spent the only
                 retry, and the retry echoed a quoted src wrongly.
-                Returns ``{unit index: (answers, score, request id) | None}``.
+                Returns ``{unit index: (answers, scores, request id) | None}``.
                 """
                 splittable = self.cfg.recovery_split and len(request.units) > 1
                 retries = self.cfg.recovery_retries
@@ -1345,13 +1480,14 @@ class LlmBackend(Backend):
                         why = {**(why or {}), "blank_outs": [
                             [r["sid"], r["id"]] for r in request.blank_outs]}
                     try:
-                        by_unit, score = self._request_token_slots(
+                        by_unit, scores_by_unit = self._request_token_slots(
                             request, system, use_logprobs, strict,
                             trace=trace, request_id=attempt_id,
                             recovery=why, consequence=consequence,
                             needs_scores=needs_scores,
                         )
-                        return {u.index: (by_unit[u.index], score, attempt_id)
+                        return {u.index: (by_unit[u.index], scores_by_unit[u.index],
+                                          attempt_id)
                                 for u in request.units}
                     except (IncompleteGenerationError, TokenSlotProtocolError) as exc:
                         last = rejection = exc
@@ -1431,10 +1567,13 @@ class LlmBackend(Backend):
                 sentences[u.index], u.targets, answers[u.index], scores[u.index],
                 observed=guards,
             )
+            if self._scores_slots:
+                self._count_slot_scores(preds, scores[u.index])
             if trace is not None:
                 self._trace_prediction(
                     trace, u, sentences[u.index], answers[u.index], preds,
                     unit_request.get(u.index), u.index in oversized_units, guards,
+                    scores[u.index],
                 )
             predictions.append(preds)
         return predictions
@@ -1899,7 +2038,7 @@ class LlmBackend(Backend):
         recovery: Optional[dict] = None,
         consequence=None,                  # str, or callable(rejection) -> str
         needs_scores: bool = False,
-    ) -> tuple[dict[int, dict[int, Optional[str]]], float]:
+    ) -> tuple[dict[int, dict[int, Optional[str]]], dict[int, dict[int, _Scored]]]:
         """
         One attempt at a planned request: get a response (from the cache or
         the provider), accept it only if the generation is confirmed complete
@@ -1918,14 +2057,22 @@ class LlmBackend(Backend):
         (or the absence of one) as soon as it arrives — before the completion
         gate and the parser can reject it — and then the parse outcome.
 
+        With ``scoring: slot_logprobs`` the reply must also carry the
+        log-probability of its tokens. Whether it does is read from
+        ``response.token_logprobs`` and never from their mean, which can be
+        missing for a replayed reply that has them all.
+
         Returns:
-            ``({sentence index: {token index: answer}}, score)``.
+            ``({sentence index: {token index: answer}},
+            {sentence index: {token index: _Scored}})``.
 
         Raises:
             ProviderUnavailableError: Transient failures outlasted max_retries.
             IncompleteGenerationError: Generation not confirmed complete
                 (truncated, refused, unsupported, unknown).
             TokenSlotProtocolError: Not an exact answer to the targets.
+            TokenAbstentionError, TokenSlotScoringError: An exact answer
+                without the log-probabilities this run needs.
             Any non-transient provider error (authentication, bad request).
         """
         expected = request.expected
@@ -1941,8 +2088,12 @@ class LlmBackend(Backend):
         if trace is not None:
             self._trace_request(trace, request_id, request, system, use_logprobs,
                                 recovery)
+        # Part of the cache key: reading, storing and removing an entry must all
+        # name the same one.
+        detail = TOKEN_LOGPROBS_DETAIL if self._scores_slots else None
         call = dict(
             logprobs=use_logprobs,
+            logprob_detail=detail,
             max_tokens=request.max_tokens,
             timeout=self.cfg.timeout_s * len(request.units),
             protocol=request.protocol,
@@ -1978,7 +2129,15 @@ class LlmBackend(Backend):
             observed: Optional[dict] = {} if trace is not None else None
             try:
                 by_address = self._validate_token_response(request, response, observed)
-                if needs_scores and response.logprob is None:
+                if self._scores_slots:
+                    if response.token_logprobs is None:
+                        raise TokenSlotScoringError(
+                            f"llm: scoring='slot_logprobs' is configured, but the "
+                            f"response for {request.where()} carried no "
+                            f"log-probabilities. The endpoint may not support "
+                            f"them for this model; use scoring: none to run "
+                            f"without scores.")
+                elif needs_scores and response.logprob is None:
                     # Abstention is on: a placeholder 0.5 must not stand in
                     # for the score this response did not carry.
                     raise TokenAbstentionError(
@@ -1986,18 +2145,19 @@ class LlmBackend(Backend):
                         f"{request.where()} carried no logprobs, or not for "
                         f"every token; its predictions cannot be scored.")
             except (IncompleteGenerationError, TokenSlotProtocolError,
-                    TokenAbstentionError) as exc:
+                    TokenAbstentionError, TokenSlotScoringError) as exc:
+                unscored = isinstance(exc, (TokenAbstentionError, TokenSlotScoringError))
                 outcome = ("rejected_incomplete"
                            if isinstance(exc, IncompleteGenerationError)
-                           else "rejected_unscored"
-                           if isinstance(exc, TokenAbstentionError)
+                           else "rejected_unscored" if unscored
                            else "rejected_invalid")
                 if response.source == "cache" and use_cache:
                     # Written before validation came first (older code), or
                     # stored by a run that did not need scores: it cannot
                     # serve this request. Drop it and ask the provider, once.
                     removed = self._cache_entry(
-                        "delete", system, request, use_logprobs)
+                        "delete", system, request, use_logprobs,
+                        logprob_detail=detail)
                     logger.warning(
                         "llm: cached response for %s was rejected (%s); entry "
                         "%s — requesting a fresh response",
@@ -2012,33 +2172,31 @@ class LlmBackend(Backend):
                     use_cache = False
                     continue
                 if trace is not None:
-                    # A response without the scores abstention needs is a
+                    # A response without the scores this run needs is a
                     # configuration/provider problem, not a model answer to
                     # recover from: it is raised, never retried or split.
                     self._trace_parse(
                         trace, request_id, request, outcome,
-                        consequence=("raised" if isinstance(exc, TokenAbstentionError)
-                                     else rejected(exc)),
+                        consequence="raised" if unscored else rejected(exc),
                         error=exc, observed=observed)
                 raise
 
             stored = False
             if response.source != "cache":
                 stored = self._cache_entry("put", system, request, use_logprobs,
-                                           response)
+                                           response, logprob_detail=detail)
             if trace is not None:
                 self._trace_parse(trace, request_id, request, "accepted",
                                   consequence="used", observed=observed,
                                   answers=by_address,
                                   cache={"stored": stored,
                                          "replayed": response.source == "cache"})
-            return (
-                {
-                    u.index: {ti: by_address[(u.sid, u.slots[ti])] for ti in u.targets}
-                    for u in request.units
-                },
-                self._compute_score(response),
-            )
+
+            def by_unit(values: Mapping) -> dict[int, dict]:
+                return {u.index: {ti: values[(u.sid, u.slots[ti])] for ti in u.targets}
+                        for u in request.units}
+            return by_unit(by_address), by_unit(
+                self._score_answers(request, response, by_address))
 
     def _validate_token_response(self, request: _PlannedRequest, response,
                                  observed: Optional[dict]):
@@ -2061,12 +2219,13 @@ class LlmBackend(Backend):
         )
 
     def _cache_entry(self, action: str, system: str, request: _PlannedRequest,
-                     use_logprobs: bool, response=None) -> bool:
+                     use_logprobs: bool, response=None,
+                     logprob_detail: Optional[str] = None) -> bool:
         """Store a validated token-mode response, or delete a rejected one."""
         cache = self._get_cache()
         key_args, key_kwargs = self._cache_key_args(
             system, request.user_prompt, request.max_tokens, use_logprobs,
-            request.protocol, True, request.request_format,
+            request.protocol, True, request.request_format, logprob_detail,
         )
         if action == "put":
             return bool(cache.put(*key_args, response, **key_kwargs))
@@ -2113,7 +2272,9 @@ class LlmBackend(Backend):
                       # Only on an attempt that carries the blank-out note:
                       # every other request is traced exactly as before.
                       **({"blank_out_recovery": TOKEN_BLANK_OUT_RECOVERY_VERSION}
-                         if request.blank_outs else {})},
+                         if request.blank_outs else {}),
+                      **({"slot_score": TOKEN_SLOT_SCORE_VERSION}
+                         if self._scores_slots else {})},
             **({"src_recovery": {"version": TOKEN_SRC_B64_RECOVERY_VERSION if request.src_b64
                                  else TOKEN_SRC_RECOVERY_VERSION,
                                  "reply_field": request.src_field,
@@ -2186,11 +2347,38 @@ class LlmBackend(Backend):
             event["cached_metadata"] = {
                 "prompt_tokens": response.prompt_tokens,
                 "completion_tokens": response.completion_tokens,
-                "not_stored": "response id, returned model, system_fingerprint "
+                "not_stored": "response id, returned model and "
+                              "system_fingerprint are not kept in the cache: "
+                              "unknown for this response"
+                if self._scores_slots else
+                              "response id, returned model, system_fingerprint "
                               "and raw message content are not kept in the "
                               "cache: unknown for this response",
             }
+        if self._scores_slots:
+            event["token_logprobs"] = self._token_logprobs_record(
+                response.token_logprobs, response.text)
         trace.emit("response", **event)
+
+    @staticmethod
+    def _token_logprobs_record(tokens: Optional[TokenLogprobs], text: str) -> Optional[dict]:
+        """
+        How the tokens of a reply match its text; ``None`` without tokens.
+
+        ``byte_span`` of a slot counts the UTF-8 bytes of the message content,
+        which is *text* unless it is given here. A token without text covers no
+        byte, so its log-probability is in no score.
+        """
+        if tokens is None:
+            return None
+        known = tokens.problem is None
+        return {
+            "problem": tokens.problem,
+            "tokens": len(tokens.lengths) if known else None,
+            "tokens_without_text": tokens.lengths.count(0) if known else None,
+            "content_same_as_text": tokens.content == text,
+            **({} if tokens.content == text else {"content": tokens.content}),
+        }
 
     def _trace_parse(self, trace, request_id, request: _PlannedRequest,
                      outcome: str, *, consequence: str, error=None,
@@ -2226,7 +2414,7 @@ class LlmBackend(Backend):
 
     def _trace_prediction(self, trace, unit: _SlotSentence, sent_tokens,
                           answers, preds, request_id, oversized: bool,
-                          guards) -> None:
+                          guards, scores: Mapping[int, _Scored]) -> None:
         if not unit.targets:
             no_request = "no generation target in this sentence"
         elif oversized:
@@ -2252,6 +2440,12 @@ class LlmBackend(Backend):
                 "answer": answers[ti] if target and answers is not None else None,
                 "candidate": top.text, "source": top.source,
                 "token_guard": (guards or {}).get(ti),
+                # Before abstention. "score" is the candidate's; "answer_score"
+                # is that of "answer", also when the token guard rejected it.
+                **({"score": top.score, "score_kind": top.score_kind,
+                    "answer_score": (self._slot_score_record(scores[ti].slot)
+                                     if ti in scores else None)}
+                   if self._scores_slots else {}),
             })
         trace.emit(
             "prediction", sid=unit.sid, request_id=request_id,
@@ -2259,16 +2453,33 @@ class LlmBackend(Backend):
             no_request_reason=no_request, slots=slots,
         )
 
+    @staticmethod
+    def _slot_score_record(slot: SlotScore) -> dict:
+        """All that the score of an answer was made of, so it can be made again."""
+        return {
+            "score": slot.score, "reason": slot.reason,
+            "logprob_sum": slot.logprob_sum, "content_tokens": slot.content_tokens,
+            "covering_tokens": slot.covering_tokens, "logprobs": list(slot.logprobs),
+            "first_token": slot.first_token,
+            "byte_span": None if slot.span is None else list(slot.span),
+        }
+
     def _build_token_preds(
         self,
         sent_tokens: list[Token],
         targets: Sequence[int],
         answers: Optional[Mapping[int, Optional[str]]],
-        score: float,
+        scores: Mapping[int, _Scored],
         observed: Optional[dict] = None,
     ) -> list[TokenPrediction]:
         """
         Build one TokenPrediction per slot, keeping the slot states apart.
+
+        *scores* holds the score of every answer and its kind. An answer
+        equal to the input keeps the fixed score 1.0, except with ``scoring:
+        slot_logprobs``: there it is an answer like any other, and its score is
+        also the ``copy_score``. Where no answer of the model is used, the
+        number is fixed and its kind is ``convention``.
 
         *observed* (trace only) receives, per token index, the token guard's
         decision when it rejects an answer.
@@ -2292,27 +2503,31 @@ class LlmBackend(Backend):
         for i, tok in enumerate(sent_tokens):
             if i not in target_set:
                 preds.append(TokenPrediction(
-                    i, [Candidate(tok.text, 1.0, "passthrough")], "llm",
-                    copy_score=1.0,
+                    i, [Candidate(tok.text, 1.0, "passthrough", SCORE_CONVENTION)],
+                    "llm", copy_score=1.0,
                 ))
                 continue
             if answers is None:
                 preds.append(TokenPrediction(
-                    i, [Candidate(tok.text, 0.0, "fallback")], "llm",
+                    i, [Candidate(tok.text, 0.0, "fallback", SCORE_CONVENTION)], "llm",
                 ))
                 continue
 
             out = answers[i]
+            score, kind, _ = scores[i]
             if out is None:
                 preds.append(TokenPrediction(
-                    i, [Candidate("", score, DELETION_SOURCE)], "llm",
+                    i, [Candidate("", score, DELETION_SOURCE, kind)], "llm",
                 ))
                 continue
 
             copy_score: Optional[float] = None
             if out == tok.text:
-                cand = Candidate(tok.text, 1.0, "copy")
-                copy_score = 1.0
+                if not self._scores_slots:
+                    score, kind = 1.0, SCORE_CONVENTION
+                cand = Candidate(tok.text, score, "copy", kind)
+                if kind != SCORE_UNAVAILABLE:
+                    copy_score = score
             else:
                 # Guard: per-token edit ratio (disabled by default)
                 if guard_ratio is not None:
@@ -2327,14 +2542,14 @@ class LlmBackend(Backend):
                                 "rejected_answer": out, "edit_ratio": ratio,
                                 "token_max_edit_ratio": guard_ratio,
                             }
-                        cand = Candidate(tok.text, 1.0, "copy")
+                        cand = Candidate(tok.text, 1.0, "copy", SCORE_CONVENTION)
                         preds.append(TokenPrediction(
                             i, [cand], "llm", copy_score=1.0,
                         ))
                         continue
                 # The model proposed a change and does not score the
                 # identity option, so copy_score stays unknown (None).
-                cand = Candidate(out, score, "llm")
+                cand = Candidate(out, score, "llm", kind)
             preds.append(TokenPrediction(i, [cand], "llm", copy_score=copy_score))
         return preds
 
