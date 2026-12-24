@@ -221,9 +221,15 @@ class CascadeBackend(Backend):
         return self._capabilities
 
     def _ensure_stages(self) -> list[tuple[Backend, Optional[float]]]:
-        """Lazily instantiate the child backends and validate configuration."""
+        """
+        Lazily instantiate the child backends and validate configuration.
+
+        The stages and the capabilities are stored only once every stage has
+        passed, so after a failure the next call builds and checks them again
+        instead of running with the stages built so far.
+        """
         if self._stages is None:
-            self._stages = []
+            stages: list[tuple[Backend, Optional[float]]] = []
             any_network = False
             any_nondeterministic = False
             n_stages = len(self._stage_specs)
@@ -274,7 +280,7 @@ class CascadeBackend(Backend):
                         idx, name, idx + 1, n_stages - 1,
                     )
 
-                self._stages.append((backend, min_conf))
+                stages.append((backend, min_conf))
                 if backend.capabilities.requires_network:
                     any_network = True
                 if not backend.capabilities.deterministic:
@@ -291,7 +297,7 @@ class CascadeBackend(Backend):
             # Alignment fidelity: worst (least precise) of all stages
             _fidelity_order = {"native": 0, "derived": 1, "unavailable": 2}
             worst_fidelity = "native"
-            for b, _ in self._stages:
+            for b, _ in stages:
                 bf = getattr(b.capabilities, "alignment_fidelity", "native")
                 if _fidelity_order.get(bf, 2) > _fidelity_order.get(worst_fidelity, 0):
                     worst_fidelity = bf
@@ -315,6 +321,7 @@ class CascadeBackend(Backend):
                 batchable=all_batchable,
                 alignment_fidelity=worst_fidelity,
             )
+            self._stages = stages
         return self._stages
 
     def binding_stages(self) -> list[tuple[str, dict, Optional[float], Backend]]:

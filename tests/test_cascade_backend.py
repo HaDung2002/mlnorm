@@ -726,3 +726,148 @@ class TestCascadeStageValidation:
             assert [p.output for p in preds[0]] == ["X", "b"]
         finally:
             self._cleanup()
+
+
+# ---------------------------------------------------------------------------
+# A refused configuration stays refused
+# ---------------------------------------------------------------------------
+
+class _CountingStage(FixedBackend):
+    """Rewrites ``u`` and counts how often it is built and asked."""
+
+    name = "counting_stage"
+    built = 0
+    asked = 0
+
+    def __init__(self, **kwargs):
+        super().__init__(predictions={"u": ("you", 0.99)}, score=0.99)
+        type(self).built += 1
+
+    def predict(self, sentences, lang, options, context=None):
+        type(self).asked += 1
+        return super().predict(sentences, lang, options, context)
+
+
+_GOOD = ("counting_stage", {})
+_GUARDED = ("counting_stage", {"min_confidence": 0.9})
+_STRING = ("string_test", {})
+_NO_SCORE = ("noscore_test", {"min_confidence": 0.5})
+_UNKNOWN = ("no_such_backend", {})
+
+# (stages, what the error says)
+_REFUSED = {
+    "first-string": ([_STRING, _GOOD], "stage 0 .*granularity"),
+    "first-no-score": ([_NO_SCORE, _GOOD], "stage 0 .*does not provide scores"),
+    "first-unknown": ([_UNKNOWN, _GOOD], "Unknown backend: 'no_such_backend'"),
+    "only-string": ([_STRING], "stage 0 .*granularity"),
+    "last-string": ([_GUARDED, _STRING], "stage 1 .*granularity"),
+    "middle-no-score": ([_GUARDED, _NO_SCORE, _GOOD], "stage 1 .*does not provide scores"),
+    "last-unknown": ([_GUARDED, _UNKNOWN], "Unknown backend: 'no_such_backend'"),
+    "nested-first": ([("cascade", {"stages": [_STRING, _GOOD]}), _GOOD],
+                     "stage 0 .*granularity"),
+    "nested-later": ([_GUARDED, ("cascade", {"stages": [_GUARDED, _STRING]})],
+                     "stage 1 .*granularity"),
+    "beside-nested": ([("cascade", {"stages": [_GOOD], "min_confidence": 0.9}), _STRING],
+                      "stage 1 .*granularity"),
+}
+
+
+class TestRefusedConfigurationStaysRefused:
+    """
+    A cascade whose stages are refused raises on every call. It used to keep
+    the stages built before the refusal, so a second call ran with those, or
+    with none and returned the input as its own output.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _stage(self, monkeypatch):
+        monkeypatch.setitem(_REGISTRY, "counting_stage", _CountingStage)
+        monkeypatch.setattr(_CountingStage, "built", 0)
+        monkeypatch.setattr(_CountingStage, "asked", 0)
+
+    @staticmethod
+    def _normalizer(stages):
+        from mlnorm.normalizer import Normalizer
+
+        return Normalizer(lang="en", backend="cascade", backend_config={"stages": stages})
+
+    @pytest.mark.parametrize("case", sorted(_REFUSED))
+    def test_both_calls_raise_the_same_error(self, case):
+        stages, says = _REFUSED[case]
+        nz = self._normalizer(stages)
+        errors = []
+        for _ in range(3):
+            with pytest.raises(ValueError, match=says) as caught:
+                nz.normalize("u")
+            errors.append(str(caught.value))
+        assert len(set(errors)) == 1
+        assert _CountingStage.asked == 0
+
+    @pytest.mark.parametrize("case", sorted(_REFUSED))
+    def test_every_way_in_raises_after_a_failure(self, case):
+        """Whichever call came first, and whichever comes next."""
+        stages, says = _REFUSED[case]
+        calls = {
+            "predict": lambda b: b.predict([[_tok("u")]], "en", PredictOptions()),
+            "predict nothing": lambda b: b.predict([], "en", PredictOptions()),
+            "capabilities": lambda b: b.capabilities,
+            "alignment fidelity": lambda b: b.get_alignment_fidelity(),
+            "supports": lambda b: b.supports("en"),
+            "check_requirements": lambda b: b.check_requirements(),
+            "load": lambda b: b.load("en"),
+            "binding_stages": lambda b: b.binding_stages(),
+            "abstention": lambda b: b.resolve_token_abstention(PredictOptions()),
+        }
+        for first in calls:
+            backend = CascadeBackend(stages=stages)
+            with pytest.raises(ValueError, match=says):
+                calls[first](backend)
+            assert backend._stages is None, first
+            for name, call in calls.items():
+                with pytest.raises(ValueError, match=says):
+                    call(backend)
+                    pytest.fail(f"{name} after {first} did not raise")
+            backend.unload("en")          # nothing was kept, so nothing to unload
+
+    def test_normalize_tokens_and_warmup_raise_after_a_failure(self):
+        nz = self._normalizer([_GUARDED, _STRING])
+        with pytest.raises(ValueError, match="granularity"):
+            nz.normalize("u")
+        for call in (lambda: nz.normalize_tokens([["u"]]),
+                     lambda: nz.check_requirements(),
+                     lambda: nz.warmup("en")):
+            with pytest.raises(ValueError, match="granularity"):
+                call()
+        assert _CountingStage.asked == 0
+
+    def test_a_stage_that_can_be_built_later_gives_the_full_cascade(self, monkeypatch):
+        """E.g. a missing dependency installed, or a file put in place, since."""
+        failures = [ImportError("not installed yet")]
+
+        def flaky(**kwargs):
+            if failures:
+                raise failures.pop()
+            return FixedBackend(predictions={"gr8": ("great", 0.8)}, score=0.6)
+
+        monkeypatch.setitem(_REGISTRY, "flaky_stage", flaky)
+        backend = CascadeBackend(
+            stages=[("fixed_hi", {"min_confidence": 0.9}), ("flaky_stage", {})])
+        sentence = [_tok("u"), _tok("gr8")]
+        with pytest.raises(ImportError, match="not installed yet"):
+            backend.predict([sentence], "en", PredictOptions())
+        preds = backend.predict([sentence], "en", PredictOptions())
+        assert [p.output for p in preds[0]] == ["you", "great"]
+
+    @pytest.mark.parametrize("stages, built", [
+        ([_GOOD], 1),
+        ([_GUARDED, _GOOD], 2),
+        ([("cascade", {"stages": [_GUARDED, _GOOD], "min_confidence": 0.9}), _GOOD], 3),
+    ], ids=["one", "two", "nested"])
+    def test_a_valid_cascade_is_built_once_and_kept(self, stages, built):
+        nz = self._normalizer(stages)
+        assert [nz.normalize("u").text for _ in range(3)] == ["you"] * 3
+        backend = nz._ensure_backend()
+        kept = backend._ensure_stages()
+        assert backend.capabilities.granularity == "token"
+        assert backend._ensure_stages() is kept and len(kept) == len(stages)
+        assert (_CountingStage.built, _CountingStage.asked) == (built, 3)
