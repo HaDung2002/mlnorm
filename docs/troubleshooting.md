@@ -7,7 +7,7 @@ problems are raised as exceptions; call
 {py:meth}`Normalizer.check_requirements() <mlnorm.Normalizer.check_requirements>`
 to get them before you start a long job.
 
-The messages below were produced by MLNorm 0.1.1. Paths and names in them
+The messages below were produced by MLNorm 0.1.2. Paths and names in them
 depend on your run.
 
 ## Missing extra
@@ -78,7 +78,7 @@ default checkpoints with `mlnorm download --backend ufal --lang ...`. The `id`,
 
 ## `resources verify` exits with status 1
 
-This is expected for a cached UFAL checkpoint in 0.1.1: it is reported as
+This is expected for a cached UFAL checkpoint in 0.1.2: it is reported as
 `unverified` because MLNorm records no hashes for UFAL checkpoints, and the
 command exits with 0 only when every entry is `verified`. `unverified` does not
 mean that the weight files were checked ([details](guides/resources.md#what-resources-verify-reports)).
@@ -140,6 +140,23 @@ What helps:
 Transient transport errors (timeouts, HTTP 429 and 5xx) are retried up to
 `max_retries` times.
 
+## LLM: no scores
+
+```text
+error: llm: scoring='slot_logprobs' is configured, but provider OpenAIProvider does not report the log-probability of each token for model 'gpt-6-luna'. Use scoring: none, or a model whose endpoint returns log-probabilities.
+error: llm: scoring='slot_logprobs' is configured, but the response for sid=0 slots 0-3 (3 target(s)) carried no log-probabilities. The endpoint may not support them for this model; use scoring: none to run without scores.
+error: llm: abstain_below is set, but the response for sid=0 slots 0-3 (3 target(s)) carried no logprobs, or not for every token; its predictions cannot be scored.
+```
+
+The model or the server does not return the log-probabilities that the setting
+needs. The first error comes before any request; the other two after a request
+whose reply is neither used nor cached. Choose a model whose endpoint returns
+them, or set `scoring: none` and remove `abstain_below`
+([](guides/llm.md#scores)).
+
+If a run succeeds but slots are `unavailable`, record a trace and read the
+`reason` ([](guides/llm.md#reading-scores-from-a-trace)).
+
 ## LLM: unsupported settings
 
 The `anthropic` and `huggingface` providers, `mode: string`, `--document` and
@@ -176,6 +193,18 @@ See [](guides/input-output.md#a-run-that-succeeds-is-not-the-same-as-a-correct-n
 - Raw text in `ja`, `ko`, `th` is experimental: prefer token slots.
 - Review a sample, or score against gold data with `mlnorm evaluate`.
 
+## `mlnorm normalize` failed and the output file is missing or old
+
+This is intended: `--output FILE` is replaced only after the whole result has been
+written ([details](guides/input-output.md#the-output-file)). Fix the cause of the
+error and run the command again. If only `--manifest` could not be written, `FILE`
+already holds the new output.
+
+- A `PermissionError` that names a file like `.FILE.k3x9q2ab.tmp` means that the
+  directory of `FILE` does not allow new files. Write to another directory.
+- A file with such a name that stays behind comes from a run that was killed. You
+  can delete it when no `mlnorm normalize` is writing to that directory.
+
 ## Exit status
 
 | Status | Seen when |
@@ -184,6 +213,6 @@ See [](guides/input-output.md#a-run-that-succeeds-is-not-the-same-as-a-correct-n
 | 1 | The run failed (for example no MFR dictionary, a missing input file, a token-slot record error, a failed LLM request), or a check reported a problem (`dict-verify`, `resources verify`, `download --resource`) |
 | 2 | Invalid arguments or configuration, a missing extra, or an unsupported language or backend, reported before the run starts |
 
-A few failures in 0.1.1, such as a missing `--input` file for `mlnorm normalize`
+A few failures in 0.1.2, such as a missing `--input` file for `mlnorm normalize`
 or a missing path for `dict-verify`, print a Python traceback instead of a
 one-line `error:` message. The last line of the traceback names the problem.

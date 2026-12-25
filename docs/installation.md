@@ -20,7 +20,7 @@ widen the platforms listed here.
 
 ```python
 import mlnorm
-print(mlnorm.__version__)   # 0.1.1
+print(mlnorm.__version__)   # 0.1.2
 ```
 
 If you used a development build installed as `mlnorm`, uninstall it first
@@ -72,13 +72,13 @@ $ python -m pip install 'mlnorm-kit[ufal,yaml]'
 ## Installing from the repository or a wheel
 
 ```console
-$ git clone --branch v0.1.1 https://github.com/HaDung2002/mlnorm.git
+$ git clone --branch v0.1.2 https://github.com/HaDung2002/mlnorm.git
 $ cd mlnorm
 $ python -m pip install '.[yaml]'      # or other extras
 ```
 
 ```console
-$ python -m pip install './mlnorm_kit-0.1.1-py3-none-any.whl[yaml]'
+$ python -m pip install './mlnorm_kit-0.1.2-py3-none-any.whl[yaml]'
 ```
 
 ## Check that the extras are there
@@ -107,7 +107,7 @@ If you installed from a checkout or a wheel, install the named extra from there
 ## Versions tested
 
 The ranges in `pyproject.toml` are lower bounds, not a list of tested versions.
-The release checks recorded in the [README](https://github.com/HaDung2002/mlnorm/blob/v0.1.1/README.md#versions-tested)
+The release checks recorded in the [README](https://github.com/HaDung2002/mlnorm/blob/v0.1.2/README.md#versions-tested)
 were made on Linux with Python 3.10–3.12, huggingface_hub 2.7.0, PyYAML 6.0.4,
 CPU-only torch 2.14.1/2.15.0, transformers 5.20.2/5.27.1 and openai 3.68.0.
 Other versions and combinations within the declared bounds have not all been

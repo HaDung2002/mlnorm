@@ -1,9 +1,9 @@
 """Sphinx configuration for the MLNorm documentation.
 
-These pages document MLNorm 0.1.1 and nothing newer. The API reference is read
+These pages document MLNorm 0.1.2 and nothing newer. The API reference is read
 from the installed ``mlnorm`` package, and the build stops unless that package
 is exactly the version below, so it cannot silently follow a later checkout.
-``docs/requirements.txt`` installs the released ``mlnorm-kit==0.1.1`` from PyPI
+``docs/requirements.txt`` installs the released ``mlnorm-kit==0.1.2`` from PyPI
 for this reason.
 
 The version alone does not decide it: a checkout on ``PYTHONPATH`` or in the
@@ -28,8 +28,8 @@ from sphinx.errors import ConfigError
 
 # -- The documented release ------------------------------------------------
 
-DOCUMENTED_VERSION = "0.1.1"
-DOCUMENTED_TAG = "v0.1.1"
+DOCUMENTED_VERSION = "0.1.2"
+DOCUMENTED_TAG = "v0.1.2"
 REPOSITORY = "https://github.com/HaDung2002/mlnorm"
 SITE_URL = "https://hadung2002.github.io/mlnorm/"
 
@@ -214,7 +214,7 @@ linkcheck_ignore = [
 # -- "mlnorm-help": the installed command's own --help text ------------------
 #
 # The CLI reference shows each command's help as printed by the installed
-# mlnorm 0.1.1, so it cannot drift from the release. Only the argument parser
+# mlnorm 0.1.2, so it cannot drift from the release. Only the argument parser
 # runs; no command is executed.
 
 from docutils import nodes  # noqa: E402

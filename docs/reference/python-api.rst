@@ -1,9 +1,9 @@
 Python API
 ==========
 
-This page lists the public Python API of MLNorm 0.1.1. The signatures are read
-from the released package (``mlnorm-kit==0.1.1``); the ``[source]`` links point
-at the ``v0.1.1`` tag.
+This page lists the public Python API of MLNorm 0.1.2. The signatures are read
+from the released package (``mlnorm-kit==0.1.2``); the ``[source]`` links point
+at the ``v0.1.2`` tag.
 
 The names below are importable from the top-level package::
 
@@ -20,7 +20,7 @@ documented here because results contain them; import them from
 
 Other modules and names in the package (backend classes, ``mlnorm.backend``,
 ``mlnorm.evaluation``, ``mlnorm.dataset_io``, helpers whose names start with an
-underscore, ...) are not part of the documented API of 0.1.1 and may change
+underscore, ...) are not part of the documented API of 0.1.2 and may change
 without notice. Parameters described below as *not supported in 0.1* or
 *experimental* follow the labels in :doc:`../scope`.
 
@@ -227,7 +227,8 @@ Normalizer
          shape of ``sentences``. The second holds one dict per sentence with
          ``sentence_idx``, ``sentence_id`` (when ``sentence_ids`` was given) and
          ``tokens``: per slot, ``raw_idx``, ``raw``, ``norm``, ``changed``,
-         ``score``, ``backend``, ``candidate_source`` and ``abstained``.
+         ``score``, ``backend``, ``candidate_source`` and ``abstained``; also
+         ``score_kind`` with the LLM setting ``scoring: slot_logprobs``.
       :raises ValueError: Invalid ``sentence_ids`` (wrong count, not integers,
          not unique), or a language the backend does not support.
       :raises mlnorm.backend.BackendContractError: A slot could not be answered,
@@ -277,13 +278,13 @@ NormalizationResult
 
       ``"reconstruction"``: :attr:`text` was rebuilt from the per-token outputs,
       and :attr:`tokens` fully explain it. This is the case for every supported
-      backend in 0.1.1. (``"backend"`` only occurs with LLM string mode, which is
+      backend in 0.1.2. (``"backend"`` only occurs with LLM string mode, which is
       not supported in 0.1.)
 
    .. attribute:: alignment_fidelity
       :type: str
 
-      ``"native"`` for every supported backend in 0.1.1: tokens and alignment
+      ``"native"`` for every supported backend in 0.1.2: tokens and alignment
       come straight from the token-level decisions.
 
    .. automethod:: edits
@@ -332,6 +333,14 @@ Result types
 
       The backend's score for the chosen output, on that backend's own scale.
       Not a probability that the output is correct.
+
+   .. attribute:: score_kind
+      :type: str | None
+
+      What :attr:`score` stands for, with the LLM backend: ``"slot"``,
+      ``"response"``, ``"convention"``, ``"placeholder"``, or ``"unavailable"``
+      when there is no score and the number is only a filler. ``None`` for MFR
+      and UFAL. See :ref:`scores <guides/llm:scores>`.
 
    .. attribute:: backend
       :type: str

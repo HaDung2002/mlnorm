@@ -15,7 +15,7 @@ normdict_dir: dicts
 Normalizer(lang="en", backend="mfr", backend_config={"normdict_dir": "dicts"})
 ```
 
-The tables below list the settings that MLNorm 0.1.1 documents. The backends
+The tables below list the settings that MLNorm 0.1.2 documents. The backends
 accept a few more keys, which are left out here because they belong to features
 outside the supported scope or are not described in the release; their
 behaviour may change.
@@ -101,7 +101,7 @@ the secret in the file.
 |---|---|---|
 | `structured_output` | `none` | `json_schema` constrains replies with a JSON Schema (`openai`; opt-in for `local` servers that support it) |
 | `structured_output_exact_count` | `true` | With `json_schema`: pin the number of items to the number of targets |
-| `scoring` | `logprobs` | `logprobs` or `none`; see [Scores](../guides/llm.md#scores) |
+| `scoring` | `logprobs` | `logprobs`, `none`, or `slot_logprobs` for a score per slot (checked with one configuration, otherwise **experimental**); see [Scores](../guides/llm.md#scores) |
 | `temperature` | `0.0` | Sampling temperature |
 | `seed` | `0` | Sampling seed; `null` for none |
 | `prompt_overhead_tokens` | `64` | Tokens reserved for the chat template |

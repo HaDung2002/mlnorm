@@ -28,7 +28,7 @@ print(nz.normalize("u r late").text)   # you are late
 | [UFAL](guides/ufal.md) | ByT5 sequence-to-sequence checkpoints: the ÚFAL MultiLexNorm 2021 models, plus MLNorm's own checkpoints for five more languages | The `ufal` extra (PyTorch, Transformers); checkpoints are downloaded from the Hugging Face Hub and cached | After the checkpoints are cached |
 | [LLM](guides/llm.md) | A large language model answers one normalization per token slot (**token mode**) | The `llm` extra, a model, an OpenAI-compatible endpoint, an API key if needed, and the model's token limits | Only with a local server |
 
-All three are **Supported** in 0.1.1, for all 17 language profiles, with the
+All three are **Supported** in 0.1.2, for all 17 language profiles, with the
 limits described in each guide. The LLM backend is supported in token mode with
 the `openai` and `local` providers only.
 

@@ -168,12 +168,137 @@ that asks for a deletion is rejected.
 
 ## Scores
 
-`scoring: logprobs` (the default) derives a score from the provider's
-log-probabilities where the provider returns them. With `scoring: none`, or a
-provider that returns none, every prediction carries the placeholder score 0.5,
-which is not a confidence. For that reason the LLM backend refuses
-`abstain_below` without real model scores, and refuses `abstain_margin` in
-token mode. The README's verified configurations use `scoring: none`.
+`scoring` decides what the `score` of a slot is:
+
+| `scoring` | Score of a slot | `score_kind` |
+|---|---|---|
+| `logprobs` (default) | One number for the whole reply, the same for every slot the reply changed, and at most about 0.731. A slot left unchanged has 1.0. If any token of the reply has no log-probability, a changed slot has the fixed number 0.5 | `response`; `convention` for the 1.0; `placeholder` for the 0.5 |
+| `slot_logprobs` | One number for each slot, from the tokens of its own answer | `slot`; `unavailable` where there is none; `convention` for a slot that does not use an answer of the model |
+| `none` | No score. A changed slot has the fixed number 0.5, an unchanged one 1.0 | `placeholder`; `convention` for the 1.0 |
+
+No score is the probability that an answer is correct, and none is calibrated.
+The configurations shown above use `scoring: none`.
+
+Abstention with `abstain_below` needs scores from the model. The LLM backend
+refuses it with `scoring: none` or a model without log-probabilities, and stops
+the run if a reply comes without the scores it needs. It refuses
+`abstain_margin` in token mode.
+
+### A score for each slot
+
+**Status: checked with one configuration, otherwise Experimental.**
+`scoring: slot_logprobs` works in token mode with `provider: openai` or
+`provider: local`, and needs a server that returns the text and the
+log-probability of every token.
+
+On December 24, 2026, five short sentences were sent to the OpenAI API with
+`gpt-4o-mini-2024-07-18` and `structured_output: none`. All 25 answers got a
+score, each score matched a separate calculation from the tokens the API
+returned, and a second run from the cache gave the same output and scores. Other
+models, local servers, `structured_output: json_schema` and deletions have not
+been checked against a real server.
+
+:::{note}
+`gpt-4o-mini-2024-07-18` leaves the OpenAI API on January 14, 2027
+([OpenAI's schedule](https://developers.openai.com/api/docs/deprecations)). It is
+named on this page as the configuration checked in December 2026. After that
+date, choose another model whose endpoint returns log-probabilities. MLNorm gets
+none from `gpt-6-luna`, the replacement OpenAI lists, and refuses
+`slot_logprobs` with it.
+:::
+
+:::{warning}
+That check covers the calculation, not the usefulness of the scores. 24 of the
+25 were above 0.99, so a threshold may separate very little, and whether a lower
+score goes with a wrong answer has not been measured. A wrong answer can have a
+high score.
+:::
+
+The score is `exp(S / n)`:
+
+- `S` is the sum of the log-probabilities of the tokens that cover the answer in
+  the model's JSON reply, quotes included;
+- `n` is the number of those tokens that hold part of the answer itself.
+
+One token can hold part of the answer, or its closing quote, together with the
+JSON punctuation next to it. The whole log-probability of that token is counted.
+
+One unlikely token weighs less in a long answer than in a short one. Do not
+compare scores between models, servers or `structured_output` settings: each can
+cut the same reply into other tokens or report other log-probabilities. The same
+holds for a `temperature` other than the default 0.
+
+Choose thresholds again when you change `scoring`. With `slot_logprobs`, an
+unchanged slot has the model's score instead of 1.0, and a slot without a score
+never meets a threshold, so `abstain_below` puts its input back.
+
+### Reading the scores
+
+Read `score_kind` before `score`: the 0.0 of an `unavailable` slot is only a
+filler, not a low score.
+
+```python
+from mlnorm import Normalizer
+
+# May call the OpenAI API; the key is read from OPENAI_API_KEY.
+nz = Normalizer("en", backend="llm", backend_config={
+    "provider": "openai",
+    "model": "gpt-4o-mini-2024-07-18",
+    "context_window_tokens": 128000,
+    "max_output_tokens": 16384,
+    "scoring": "slot_logprobs",
+    "cache_path": "slot-scores.sqlite",
+})
+for token in nz.normalize("u wanna go").tokens:
+    if token.score_kind == "unavailable":
+        print(token.raw, "->", token.output, "(no score)")
+    else:
+        print(token.raw, "->", token.output, round(token.score, 3), token.score_kind)
+```
+
+`normalize_tokens()` and `mlnorm normalize --format jsonl --alignment` write
+`score_kind` next to `score` in each per-token record, with `slot_logprobs` only.
+
+### Reading scores from a trace
+
+The output of `mlnorm normalize-tokens` holds no scores. Its `--manifest FILE`
+counts the slots by kind (`slot_scores`), and `--llm-trace-dir NEW_DIR` records
+the score of each slot. Here `llm-slots.yaml` is your LLM configuration with
+`scoring: slot_logprobs`:
+
+```console
+$ mlnorm normalize-tokens --lang en --backend llm --backend-config llm-slots.yaml \
+      --input posts.tokens.jsonl --output posts.llm.jsonl --llm-trace-dir trace
+```
+
+`trace/events.jsonl` holds one JSON object per line. An event of kind
+`prediction` has the slots of one sentence:
+
+```python
+import json
+
+with open("trace/events.jsonl", encoding="utf-8") as f:
+    for event in map(json.loads, f):
+        if event["kind"] != "prediction":
+            continue
+        for slot in event["slots"]:
+            if slot["score_kind"] == "convention":
+                continue
+            detail = slot["answer_score"]
+            print(event["sid"], slot["id"], slot["answer"], detail["score"], detail["reason"])
+```
+
+`score` and `score_kind` in the trace are those before abstention.
+`answer_score` shows how the score was made: the sum, the number of content
+tokens and the log-probability of every token, or the `reason` there is none:
+
+| `reason` | Meaning |
+|---|---|
+| `token_text_mismatch` | The tokens the server reported do not spell its reply. Concerns every slot of the reply |
+| `literal_not_located` | The answer was not found at the slot's place in the reply |
+| `shared_with_other_value` | One token holds this answer and part of another value |
+| `logprob_not_reported` | A token of the answer has no usable log-probability |
+| `no_content_token` | No token holds part of the answer |
 
 ## Cache
 
@@ -181,6 +306,12 @@ Completed responses are cached by default in `.mlnorm_llm_cache.sqlite` in the
 working directory (`cache_path` changes it), so a repeated identical request is
 answered from the cache instead of the API. The cache holds the model's output.
 Set `cache: none` to turn it off. Rejected responses are never cached.
+
+`scoring: slot_logprobs` does not use replies cached by an earlier version or
+with another `scoring`, so its first run sends the requests again. It keeps its
+replies in a table of their own in the same file, with the log-probability of
+every token (roughly 30 bytes more per token). Give it a `cache_path` of its own
+if the existing file must not change.
 
 ## Network
 
@@ -205,6 +336,6 @@ example, rewrite a word into another script. The model's answers are returned in
 Unicode NFC form. Review a sample of the output for your language before relying
 on it.
 
-No model or provider is listed as verified in these pages beyond what the
-release notes state. A provider with an OpenAI-compatible API is not verified
+No model or provider is listed as verified in these pages beyond what they and
+the release notes state. A provider with an OpenAI-compatible API is not verified
 because of that compatibility alone.

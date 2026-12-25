@@ -3,7 +3,7 @@
 ## MLNorm
 
 MLNorm's own code is released under the
-[MIT License](https://github.com/HaDung2002/mlnorm/blob/v0.1.1/LICENSE). The
+[MIT License](https://github.com/HaDung2002/mlnorm/blob/v0.1.2/LICENSE). The
 MIT License covers MLNorm's code only. It does not extend to the third-party
 code, models and data named below, whose terms are set by their owners.
 
@@ -40,4 +40,4 @@ licences.
 
 If you use the ÚFAL checkpoints, their model cards ask you to cite Samuel &
 Straka (2021). The MLNorm repository does not publish a citation for MLNorm
-itself in 0.1.1.
+itself in 0.1.2.
