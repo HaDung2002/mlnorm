@@ -8,7 +8,7 @@ MLNorm turns noisy user-generated text into its normalized form — for example 
 
 MLNorm normalizes raw text (a string, a batch, or a file with one text per line) as well as pre-tokenized data, where every input token gets exactly one output and record identity and order are kept. It can also score predictions against gold annotations.
 
-This README describes MLNorm 0.1.1, a patch release of 0.1.0 ([Changes in 0.1.1](#changes-in-011)). The distribution is named `mlnorm-kit`; the Python package you import and the command you run are both `mlnorm` ([Installation](#installation)).
+This README describes MLNorm 0.1.2 ([Changes in 0.1.2](#changes-in-012)). The distribution is named `mlnorm-kit`; the Python package you import and the command you run are both `mlnorm` ([Installation](#installation)).
 
 [Documentation](https://hadung2002.github.io/mlnorm/)
 
@@ -22,7 +22,7 @@ This README describes MLNorm 0.1.1, a patch release of 0.1.0 ([Changes in 0.1.1]
 - [Evaluation](#evaluation)
 - [Network access and resources](#network-access-and-resources)
 - [Known limitations](#known-limitations)
-- [Changes in 0.1.1](#changes-in-011)
+- [Changes in 0.1.2](#changes-in-012) · [Changes in 0.1.1](#changes-in-011)
 - [Notes for users of pre-release versions](#notes-for-users-of-pre-release-versions)
 - [Building dictionaries from a checkout (maintainers)](#building-dictionaries-from-a-checkout-maintainers)
 - [Running tests](#running-tests)
@@ -78,6 +78,7 @@ A profile sets the tokenizer and casing for a language and names its UFAL checkp
 
 Available, but not yet settled or validated:
 - **raw-text input in Japanese, Korean and Thai** (`ja`, `ko`, `th`) with any backend, because the segmentation has not been verified ([Known limitations](#known-limitations)); token slots in these languages are supported;
+- **`scoring: slot_logprobs`** of the LLM backend, except with the one configuration it was checked with ([Scores](#scores));
 - the **cascade** backend, which chains backends by confidence thresholds that are not calibrated across backends;
 - language detection with `lang="auto"` / `--lang auto` (`auto` extra), which is unreliable on short, noisy or code-switched text;
 - `--enhance`, `--merge-repair` and `--casing restore` (Python: `enhance=`, `merge_repair=`, `casing="restore"`);
@@ -119,7 +120,7 @@ python -m pip install '.[yaml]'     # or other extras, as above
 Or from a wheel file:
 
 ```bash
-python -m pip install './mlnorm_kit-0.1.1-py3-none-any.whl[yaml]'
+python -m pip install './mlnorm_kit-0.1.2-py3-none-any.whl[yaml]'
 ```
 
 The core package depends only on `huggingface_hub`. Extras:
@@ -148,7 +149,7 @@ python -m pip install 'mlnorm-kit[ufal,yaml]'
 
 ### Versions tested
 
-The ranges in `pyproject.toml` are lower bounds, not a list of tested versions. The checks in this section were made on 0.1.0; 0.1.1 changes only how a file in the Hugging Face cache is recognized by `mlnorm resources verify` and by the lookup of installed data resources ([Changes in 0.1.1](#changes-in-011)). As of December 14, 2026, `mlnorm-kit` 0.1.0 built from commit `8c3f08f` has been checked in the following Linux environments:
+The ranges in `pyproject.toml` are lower bounds, not a list of tested versions. The checks in this section were made on 0.1.0; 0.1.1 changes only how a file in the Hugging Face cache is recognized by `mlnorm resources verify` and by the lookup of installed data resources ([Changes in 0.1.1](#changes-in-011)), and 0.1.2 changes the LLM backend and `cascade`, not how MFR and UFAL normalize ([Changes in 0.1.2](#changes-in-012)). The new LLM scores were checked separately ([Scores](#scores)). As of December 14, 2026, `mlnorm-kit` 0.1.0 built from commit `8c3f08f` has been checked in the following Linux environments:
 
 | Package | Local CI: offline tests and wheel/sdist quickstarts | Installed-package smoke: wheel from TestPyPI |
 |---------|--------------------------------------------------|---------------------------------------------|
@@ -226,7 +227,9 @@ results = nz.normalize_batch(["u r late", "wanna go?"])   # one backend call for
 print([r.text for r in results])                         # ['you are late', 'want to go?']
 ```
 
-`mlnorm normalize --input FILE` reads one text per line and writes one normalized line per input line; blank lines are kept. Without `--output` it writes to standard output. `--format jsonl` writes one JSON object for each non-blank input line, with `text`, `lang`, `text_source` and, when backends report it, a `provenance` count; a blank input line stays a blank output line, so line numbers still match the input. Adding `--alignment` includes per-token details (`raw`, `output`, `op`, `score`, `backend`, `candidate_source`, `abstained`) and character spans.
+`mlnorm normalize --input FILE` reads one text per line and writes one normalized line per input line; blank lines are kept. Without `--output` it writes to standard output. `--format jsonl` writes one JSON object for each non-blank input line, with `text`, `lang`, `text_source` and, when backends report it, a `provenance` count; a blank input line stays a blank output line, so line numbers still match the input. Adding `--alignment` includes per-token details (`raw`, `output`, `op`, `score`, `backend`, `candidate_source`, `abstained`) and character spans. With the LLM setting `scoring: slot_logprobs` it also includes `score_kind` ([Scores](#scores)).
+
+With `--output FILE`, the result goes to a temporary file in the same directory, which replaces `FILE` once the whole result has been written. An error in processing or writing, or Ctrl-C, before the replacement leaves `FILE` as it was, also if it is the input file. Existing contents remain visible until the replacement. `--manifest` is written after it: an error there does not restore the previous `FILE`. Standard output, devices and pipes are written directly and do not have this protection.
 
 ### Pre-tokenized: token slots
 
@@ -428,6 +431,58 @@ scoring: none
 
 **Output quality** depends on the model you choose. Passing the structural checks means every slot was answered, not that every answer is right. Review a sample of the output for your language before relying on it.
 
+#### Scores
+
+`scoring` decides what the `score` of a slot is:
+
+| `scoring` | Score of a slot |
+|---|---|
+| `logprobs` (default) | One number for the whole reply, the same for every slot the reply changed, and at most about 0.731. A slot left unchanged has 1.0. If any token of the reply has no log-probability, a changed slot has the fixed number 0.5 |
+| `slot_logprobs` (new in 0.1.2) | One number for each slot, from the tokens of its own answer |
+| `none` | No score. A changed slot has the fixed number 0.5, an unchanged one 1.0 |
+
+`slot_logprobs` works in token mode with `provider: openai` or `provider: local`, and needs a server that returns the text and the log-probability of every token.
+
+**What has been checked.** On December 24, 2026, five short sentences were sent to the OpenAI API with `gpt-4o-mini-2024-07-18` and `structured_output: none`. All 25 answers got a score, each score matched a separate calculation from the tokens the API returned, and a second run from the cache gave the same output and scores. Any other configuration is **experimental**: other models, local servers, `structured_output: json_schema` and deletions have not been checked against a real server.
+
+**This model leaves the OpenAI API on January 14, 2027** ([OpenAI's schedule](https://developers.openai.com/api/docs/deprecations)). It is named here, and in the example below, as the configuration checked in December 2026. After that date, choose another model whose endpoint returns log-probabilities. MLNorm gets none from `gpt-6-luna`, the replacement OpenAI lists, and refuses `slot_logprobs` with it.
+
+That check covers the calculation, not the usefulness of the scores. 24 of the 25 were above 0.99, so a threshold may separate very little, and whether a lower score goes with a wrong answer has not been measured.
+
+**How it is calculated.** The score is `exp(S / n)`. `S` is the sum of the log-probabilities of the tokens that cover the answer in the model's JSON reply, quotes included; `n` is the number of those tokens that hold part of the answer itself. One token can hold part of the answer, or its closing quote, together with the JSON punctuation next to it; the whole log-probability of that token is counted.
+
+**Before you use it:**
+- It is not the probability that the answer is correct, and it is not calibrated. A wrong answer can have a high score.
+- Do not compare scores between models, servers or `structured_output` settings.
+- Read `score_kind` before `score`. `slot` is a score from the model. `unavailable` means that there is none, and its 0.0 is only a filler. `convention` is a number fixed by a rule, for a slot that does not use an answer of the model, such as punctuation.
+- Choose thresholds again. An unchanged slot has the model's score instead of 1.0, and a slot without a score never meets a threshold, so `abstain_below` puts its input back.
+
+```python
+from mlnorm import Normalizer
+
+# May call the OpenAI API; the key is read from OPENAI_API_KEY.
+nz = Normalizer("en", backend="llm", backend_config={
+    "provider": "openai",
+    "model": "gpt-4o-mini-2024-07-18",
+    "context_window_tokens": 128000,
+    "max_output_tokens": 16384,
+    "scoring": "slot_logprobs",
+    "cache_path": "slot-scores.sqlite",
+})
+for token in nz.normalize("u wanna go").tokens:
+    if token.score_kind == "unavailable":
+        print(token.raw, "->", token.output, "(no score)")
+    else:
+        print(token.raw, "->", token.output, round(token.score, 3), token.score_kind)
+```
+
+**Where to find the scores:**
+- `normalize()`: `score` and `score_kind` of each token in `result.tokens`.
+- `normalize_tokens()`, and `mlnorm normalize --format jsonl --alignment`: `score_kind` next to `score` in each per-token record.
+- `mlnorm normalize-tokens`: **the output file holds no scores.** With `--manifest FILE`, the run manifest counts the slots by kind (`slot_scores`); with `--llm-trace-dir NEW_DIR`, the trace records the score of each slot and how it was made ([example](https://hadung2002.github.io/mlnorm/guides/llm.html#reading-scores-from-a-trace)).
+
+**Cache, errors and resuming.** Replies cached by 0.1.1 or with another `scoring` are not used for `slot_logprobs`, so the first run sends its requests again. The new entries go into a table of their own in the same file, with the log-probability of every token; use a separate `cache_path` if the existing file must not change. A valid reply without any log-probabilities stops the run with an error and is not cached. An interrupted `normalize-tokens` run cannot be resumed with another `scoring`.
+
 ## Evaluation
 
 `mlnorm evaluate` scores one prediction file against gold annotations; `mlnorm compare` scores several and prints a table:
@@ -537,7 +592,23 @@ A copy already installed (under `MLNORM_RESOURCES_DIR` if set, otherwise in the 
 - **No manual review per language.** MLNorm 0.1 has had no systematic manual review of its output by speakers of each language, and quality is not equal across languages. Output from one `gpt-6-luna` configuration was screened with automatic checks and compared with annotated data. That screening found content errors, such as words rewritten in another script, and it cannot find every error; it says nothing about other models or settings. Review a sample for your language and data before relying on the output.
 - **Raw text in Japanese, Korean and Thai is experimental.** It goes through a segmenter: fugashi/UniDic, falling back to SudachiPy, for `ja`; whitespace (eojeol) for `ko`; PyThaiNLP `newmm` for `th`. Its agreement with the tokenization of the training data has not been verified. Prefer token slots when your data is already tokenized that way.
 - **What a resume does not check yet.** A `mlnorm normalize-tokens` checkpoint records the `--backend-config` file as written. An MFR dictionary is recorded by its path, not its content, and a cascade's stages without their defaults or their dictionaries' content. An LLM run started from the Python API does not record the Normalizer options (`bias`, `casing`, `abstain_below`, ...). Keep these unchanged between a failed attempt and its resume, or start a new run. The run manifest records the SHA-256 of each MFR dictionary as it was loaded.
-- **Abstention.** `--abstain-below` and `--abstain-margin` (Python: `abstain_below`, `abstain_margin`) keep a token unchanged when the backend's score is low. Scores are on each backend's own scale, so a threshold does not carry over from one backend to another.
+- **Abstention.** `--abstain-below` and `--abstain-margin` (Python: `abstain_below`, `abstain_margin`) keep a token unchanged when the backend's score is low. Scores are on each backend's own scale, so a threshold does not carry over from one backend to another, nor from one `scoring` setting of the LLM backend to another ([Scores](#scores)).
+
+## Changes in 0.1.2
+
+0.1.2 adds an optional setting to the LLM backend and fixes three errors: in the output file of `mlnorm normalize`, in the LLM backend and in the experimental `cascade` backend. Apart from these cases, existing configurations give the same output and scores as 0.1.1, and their LLM caches and `normalize-tokens` checkpoints stay usable.
+
+- **New: a score for each slot.** `scoring: slot_logprobs` gives every slot of the LLM backend a score from the tokens of its own answer, instead of one number for the whole reply. It is off by default, was checked with one OpenAI model, and is experimental with any other configuration ([Scores](#scores)).
+- **New: `score_kind`** on the tokens of a result says what the LLM backend's `score` stands for. Files contain it only with the new setting.
+- **Fixed: a failed `mlnorm normalize` no longer damages the output file.** In 0.1.1 `--output FILE` was emptied before the first backend call, so a run that failed or was stopped with Ctrl-C left `FILE` empty or incomplete. `FILE` is now replaced only after the whole result has been written ([Raw text](#raw-text)). This changes a few other things:
+  - Existing contents of `FILE` remain visible until the replacement. It never shows partial results, and a failed run leaves none.
+  - The directory of `FILE` must allow new files. If it does not, the command stops before the first backend call; 0.1.1 could still overwrite an existing file there.
+  - Permission bits and symlinks are kept, but `FILE` becomes a new file: its other hard links keep the old content, and its owner and other attributes can differ.
+  - A run stopped by SIGTERM, SIGKILL or a crash can leave a temporary file named `.FILE.*.tmp`, where `FILE` may be shortened.
+  - `--manifest` is written after the replacement. An error there makes the command fail, but the new output stays in place.
+- **Fixed: a token without a log-probability no longer stops the run with a `TypeError`.** This happened with `scoring: logprobs` when a server reported `null` for the log-probability of a token. Such a reply now counts as one without a score: a slot it changed has the fixed number 0.5, and in token mode a run with `abstain_below` stops with an error that says why.
+- **Fixed: a `cascade` with a refused configuration keeps refusing it.** In 0.1.1 the first call raised the error, but a second call on the same `Normalizer` could return its input unchanged, or use only some of the stages.
+- **Corrected: the threshold advice for an LLM stage** in the documentation of `cascade`. It suggested 0.6–0.9, although the default score never exceeds about 0.731.
 
 ## Changes in 0.1.1
 

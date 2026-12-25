@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mlnorm-kit"  # the import package and the command are both "mlnorm"
-version = "0.1.1"
+version = "0.1.2"
 description = "Multilingual Lexical Normalization Toolkit — end-to-end raw-string to normalized-string pipeline for 17 language varieties"
 readme = "README.md"
 requires-python = ">=3.10"
