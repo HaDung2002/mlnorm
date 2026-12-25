@@ -11,7 +11,7 @@ name: Docs
 #   DOCS_PAGES_ENABLED is set to "true". Pages must be enabled first, with
 #   "GitHub Actions" as the source (Settings > Pages).
 #
-# The docs describe mlnorm-kit 0.1.1: docs/requirements.txt installs that
+# The docs describe mlnorm-kit 0.1.2: docs/requirements.txt installs that
 # release from PyPI, and the build stops if another version is installed or if
 # "import mlnorm" does not load that installed release (see
 # docs/_scripts/release_check.py).

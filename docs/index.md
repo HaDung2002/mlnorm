@@ -1,4 +1,4 @@
-# MLNorm 0.1.1
+# MLNorm 0.1.2
 
 MLNorm is an open-source Python toolkit for **multilingual lexical normalization
 of social-media text**: it turns noisy user-generated text into its normalized
@@ -20,9 +20,9 @@ The distribution on PyPI is named `mlnorm-kit`. The package you import and the
 command you run are both `mlnorm`.
 
 :::{note}
-These pages describe **MLNorm 0.1.1**, as published on PyPI
-(`mlnorm-kit==0.1.1`) and tagged
-[`v0.1.1`](https://github.com/HaDung2002/mlnorm/tree/v0.1.1) in the repository.
+These pages describe **MLNorm 0.1.2**, as published on PyPI
+(`mlnorm-kit==0.1.2`) and tagged
+[`v0.1.2`](https://github.com/HaDung2002/mlnorm/tree/v0.1.2) in the repository.
 Features are labelled **Supported**, **Experimental** or **Not supported in
 0.1**; see [](scope.md).
 :::

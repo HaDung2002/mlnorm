@@ -68,6 +68,33 @@ input line.
 :language: text
 ```
 
+### The output file
+
+With `--output FILE`, `mlnorm normalize` writes to a temporary file in the same
+directory and replaces `FILE` once the whole result has been written. An error in
+processing or writing, or Ctrl-C, before the replacement leaves `FILE` as it was;
+if it did not exist, it is not created. `FILE` may be the input file.
+
+- Existing contents remain visible until the replacement; `FILE` never shows
+  partial results. To follow the results as they come, leave out `--output`:
+  standard output, devices and pipes are written directly. What was written there
+  before a failure stays written.
+- A `FILE` that cannot be written is refused before the first backend call. Its
+  directory must allow new files, also if `FILE` exists already.
+- Permission bits are kept. If `FILE` is a symlink, the link is kept and the file
+  it leads to is replaced.
+- `FILE` becomes a new file: its other hard links keep the old content, and its
+  owner and other attributes can differ.
+- A run stopped by SIGTERM, SIGKILL or a crash can leave a temporary file named
+  `.FILE.*.tmp`, where `FILE` may be shortened. Until the replacement, `FILE`
+  itself is unchanged. There is no guarantee for a power failure or a file system
+  crash.
+- `--manifest` is written after the replacement. An error there makes the command
+  fail, but does not restore the previous `FILE`: the new output stays in place.
+
+Up to 0.1.1, `FILE` was emptied when the run started, and a failed run left it
+empty or incomplete.
+
 ## Token slots
 
 With pre-tokenized input, every input token is a **slot**, and MLNorm keeps the
@@ -155,6 +182,7 @@ token in `result.tokens`, with:
 | `output` | The normalized form |
 | `op` | `COPY`, `SUB` (replaced), `SPLIT` (one token became several words), `MERGE` (several tokens became one), `DELETE` |
 | `score` | The backend's score for the chosen output ([below](#scores-and-abstention)) |
+| `score_kind` | What the LLM backend's `score` stands for ([](llm.md#scores)); `None` for MFR and UFAL. JSONL output has it only with `scoring: slot_logprobs` |
 | `backend` | Which backend produced it, such as `mfr` |
 | `candidate_source` | Who produced the final output ([below](#provenance)) |
 | `abstained` | Whether abstention reverted the token to its input |
@@ -171,13 +199,14 @@ span pair per token:
 - `out_start`, `out_end`: character offsets in `result.text` (end exclusive);
 - `op`: the token's edit operation.
 
-`result.alignment_fidelity` is `native` for all supported backends in 0.1.1:
+`result.alignment_fidelity` is `native` for all supported backends in 0.1.2:
 the alignment comes from the token-level decisions themselves.
 
 `normalize_tokens()` returns different alignment records: one dict per sentence
 with `sentence_idx` (and `sentence_id` when you passed `sentence_ids`) and, per
 slot, `raw_idx`, `raw`, `norm`, `changed`, `score`, `backend`,
-`candidate_source` and `abstained`.
+`candidate_source` and `abstained`. With the LLM setting
+`scoring: slot_logprobs`, each slot also has `score_kind`.
 
 ## Provenance
 
@@ -201,15 +230,16 @@ Each backend scores its choice on **its own scale**:
 |---|---|
 | MFR | The share of training observations for the chosen form (`count_best / count_total`); 1.0 for a known word; 0.0 for an unseen token |
 | UFAL | The beam-search score of the selected output, in log space |
-| LLM | With `scoring: logprobs` and a provider that returns log-probabilities, a value derived from them; otherwise the fixed placeholder 0.5 |
+| LLM | Depends on `scoring` ([](llm.md#scores)): by default one number for a whole reply, with `slot_logprobs` one for each slot. Check `score_kind`: some numbers are fixed and not a score |
 
 None of these is a calibrated probability that the output is correct, and a
-threshold that suits one backend does not carry over to another.
+threshold that suits one backend does not carry over to another, nor from one
+`scoring` setting of the LLM backend to another.
 
-Abstention keeps a token unchanged when the backend is not confident enough:
+Abstention keeps a token unchanged when its score is too low:
 
 - `abstain_below=T` (CLI `--abstain-below T`) reverts a changed token whose score
-  is below `T`.
+  is below `T`, or that has no score (`score_kind` is `unavailable`).
 - `abstain_margin=M` (CLI `--abstain-margin M`) reverts a changed token whose
   score exceeds the score of keeping it by less than `M`. It needs a backend that
   reports a score for keeping the token; where none is reported, the margin is

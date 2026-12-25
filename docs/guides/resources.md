@@ -83,7 +83,7 @@ The command exits with status 0 only when **every** entry is `verified`.
 
 MLNorm 0.1 records no hashes for UFAL checkpoints. A checkpoint that is present
 is therefore reported as `unverified` and the command **exits with status 1**.
-This is the expected result for a correctly cached checkpoint in 0.1.1.
+This is the expected result for a correctly cached checkpoint in 0.1.2.
 
 A checkpoint counts as present when its `config.json` at the pinned revision is
 in the cache. `unverified` does **not** mean that the weights were checked:

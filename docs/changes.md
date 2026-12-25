@@ -1,4 +1,43 @@
-# Changes in 0.1.1
+# Changes in 0.1.2
+
+0.1.2 adds an optional setting to the LLM backend and fixes three errors: in the
+output file of `mlnorm normalize`, in the LLM backend and in the experimental
+`cascade` backend. Apart from these cases, existing configurations give the same
+output and scores as 0.1.1, and their LLM caches and `normalize-tokens`
+checkpoints stay usable.
+
+**New: a score for each slot.**
+`scoring: slot_logprobs` gives every slot of the LLM backend a score from the
+tokens of its own answer, instead of one number for the whole reply. It is off
+by default, was checked with one OpenAI model, and is experimental with any
+other configuration ([details](guides/llm.md#a-score-for-each-slot)).
+
+**New: `score_kind`** on the tokens of a result says what the LLM backend's
+`score` stands for. Files contain it only with the new setting.
+
+**Fixed: a failed `mlnorm normalize` no longer damages the output file.**
+In 0.1.1 `--output FILE` was emptied before the first backend call, so a run that
+failed or was stopped with Ctrl-C left `FILE` empty or incomplete. `FILE` is now
+replaced only after the whole result has been written. As a consequence, it shows
+no partial results during a run, its directory must allow new files, and its other
+hard links keep the old content
+([details](guides/input-output.md#the-output-file)).
+
+**Fixed: a token without a log-probability no longer stops the run with a
+`TypeError`.**
+This happened with `scoring: logprobs` when a server reported `null` for the
+log-probability of a token. Such a reply now counts as one without a score: a
+slot it changed has the fixed number 0.5, and in token mode a run with
+`abstain_below` stops with an error that says why.
+
+**Fixed: a `cascade` with a refused configuration keeps refusing it.**
+In 0.1.1 the first call raised the error, but a second call on the same
+`Normalizer` could return its input unchanged, or use only some of the stages.
+
+The full release notes are on
+[GitHub](https://github.com/HaDung2002/mlnorm/releases/tag/v0.1.2).
+
+## Changes in 0.1.1
 
 0.1.1 is a patch release of 0.1.0. The supported scope, the experimental
 features and the limitations are unchanged. Normalization output is not

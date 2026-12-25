@@ -4,12 +4,12 @@
 #   python -m pip install -r docs/requirements.txt
 #
 # The documented release itself is installed from PyPI, so the API reference
-# and the CLI help always describe mlnorm-kit 0.1.1, whatever the checkout.
+# and the CLI help always describe mlnorm-kit 0.1.2, whatever the checkout.
 # Do not replace it with an editable or local install, or put src/ on
 # PYTHONPATH: docs/conf.py stops the build unless "import mlnorm" loads the
 # files of this installed release.
 # The yaml extra lets docs/_scripts/check_examples.py run the CLI examples.
-mlnorm-kit[yaml]==0.1.1
+mlnorm-kit[yaml]==0.1.2
 
 sphinx==9.1.1
 furo==2025.12.19

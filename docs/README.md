@@ -1,6 +1,6 @@
 # MLNorm documentation sources
 
-The user documentation for MLNorm 0.1.1, built with
+The user documentation for MLNorm 0.1.2, built with
 [Sphinx](https://www.sphinx-doc.org/) and published at
 <https://hadung2002.github.io/mlnorm/> once GitHub Pages is enabled. This file
 is for maintainers; it is not part of the built site.
@@ -21,14 +21,14 @@ is for maintainers; it is not part of the built site.
 
 ## Build and preview
 
-Use a separate environment. It installs the released `mlnorm-kit==0.1.1` from
+Use a separate environment. It installs the released `mlnorm-kit==0.1.2` from
 PyPI, so the API reference and the CLI help describe that release whatever the
 checkout contains; `conf.py` stops the build if another version is installed.
 
 A matching version is not enough, because a checkout has the same version.
 `conf.py` also stops the build, and `check_examples.py` stops before running
 any example, unless `import mlnorm` loads the files of that installed
-distribution. Refused, also at version 0.1.1:
+distribution. Refused, also at version 0.1.2:
 
 - a checkout or other copy of `mlnorm` reached first through `PYTHONPATH`, the
   current directory (for example running from `src/`) or a `.pth` file;

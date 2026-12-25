@@ -1,6 +1,6 @@
 # What 0.1 supports
 
-MLNorm 0.1.1 sorts its features into three groups. Code for some unsupported
+MLNorm 0.1.2 sorts its features into three groups. Code for some unsupported
 features is still present in the package; that does not make it part of the
 supported scope.
 
@@ -40,6 +40,8 @@ The 17 profiles are 15 languages and two code-switched varieties (`iden`,
 
 - Raw-text input in Japanese, Korean and Thai, with any backend, because the
   segmentation has not been verified. Token slots in these languages are supported.
+- `scoring: slot_logprobs` of the LLM backend, except with the one configuration
+  it was checked with ([](guides/llm.md#a-score-for-each-slot)).
 - The **cascade** backend (`backend="cascade"`), which chains backends by
   confidence thresholds that are not calibrated across backends.
 - Language detection with `lang="auto"` / `--lang auto` (`auto` extra), which is
@@ -98,8 +100,10 @@ What a resume does not check yet
 Scores are not comparable across backends
 : `abstain_below` and `abstain_margin` compare against each backend's own
   score, on its own scale ([](guides/input-output.md#scores-and-abstention)).
+  Scores of the LLM backend are not comparable across models, servers or
+  `scoring` settings either ([](guides/llm.md#scores)).
 
-## Planned, not in 0.1.1
+## Planned, not in 0.1.2
 
 Improvements to raw-string handling and to the cascade are planned for a later
-release. They are not part of 0.1.1 and are not described in these pages.
+release. They are not part of 0.1.2 and are not described in these pages.

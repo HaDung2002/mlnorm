@@ -2,7 +2,7 @@
 
 The `mlnorm` command is installed with the package. Run `mlnorm --help` for the
 list of commands and `mlnorm <command> --help` for their options; the full help
-of each command, as printed by MLNorm 0.1.1, is included below.
+of each command, as printed by MLNorm 0.1.2, is included below.
 
 ```console
 $ mlnorm <command> [options]
@@ -61,7 +61,7 @@ $ mlnorm normalize --lang en --backend mfr --backend-config mfr.yaml \
 | Option | Meaning |
 |---|---|
 | `--input FILE` | Input text, one text per line (**required**) |
-| `--output FILE` | Output file (default: standard output) |
+| `--output FILE` | Output file (default: standard output). A regular file is [replaced only after the whole result has been written](../guides/input-output.md#the-output-file) |
 | `--format text\|jsonl` | `text` (default) writes one normalized line per input line. `jsonl` writes one JSON object per non-blank input line with `text`, `lang`, `text_source` and, when reported, `provenance` |
 | `--alignment` | With `jsonl`: add `alignment_fidelity`, per-token `tokens` (`raw`, `output`, `op`, `score`, `backend`, `candidate_source`, `abstained`) and character `alignment` spans |
 | `--batch-lines N` | Lines per backend call (default 64; 1 disables batching) |
@@ -254,7 +254,7 @@ $ mlnorm resources verify --backend ufal --lang de en
 
 Count `.norm` files into MFR lookup tables (`mfr_<lang>.json`) in the older
 table format, which the MFR backend can also read (`table_paths`, `table_dir`).
-This command is not described in the 0.1.1 README; use
+This command is not described in the 0.1.2 README; use
 [`dict-build`](#mlnorm-dict-build) for new dictionaries.
 
 ```{mlnorm-help} mfr-build
